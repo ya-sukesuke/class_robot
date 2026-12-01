@@ -136,7 +136,7 @@ LINE_BACK_KP = 2        # 後退中のラインセンサの補正（0 にする�
 #   4. 90度回って、ライントレース＋カメラで car_pos_obj まで進む → つかむ
 #      → 中央の白線まで後退して引く → はなす → 2 に戻る
 USE_LINE_START = True   # True: 上の流れで動く（False なら最初からカメラだけの制御）
-START_TARGET = ""       # 最初に引く物体の名前（board_vision で登録した名前。例: "green1"）。空なら START_COLOR で選ぶ
+START_TARGET = "green1"       # 最初に引く物体の名前（board_vision で登録した名前。例: "green1"）。空なら START_COLOR で選ぶ
 START_COLOR = "green"   # 最初に引く物体の色（START_TARGET が空のとき。見つからなければ正面の一番近い物体）
 START_USE_LINE = True   # True: レーンの付け根（中央の白線）までカメラで進み、そこからレーンをライントレースして取る
                         # False: カメラだけで物体へ進む（前の動き）
