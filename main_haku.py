@@ -52,8 +52,10 @@ from robot_hat import Pin, Servo
 DRY_RUN = False         # True: モーター・サーボを動かさず、判断の結果だけ表示する
 
 # --- 盤面（board_vision.py と合わせる）---
-BOARD_W, BOARD_H = 600, 400   # 補正後の盤面画像サイズ[px]
-LINE_Y = 200                  # 中央のライン（board_vision.py の LINE_Y）
+BOARD_W, BOARD_H = 600, 300   # 補正後の盤面画像サイズ[px]
+LINE_Y = 300                  # 中央のライン（仕切り）の y[px]。
+                              # 四隅を「自陣の端」と「中央の仕切り」でクリックしているので、仕切りは補正後の画像の下端(=BOARD_H)
+                              # ※ 200 のままだと、自陣の物体（y≈330）がすべて「相手側」扱いになり、何も狙わない
 OUR_SIDE = "top"              # 自陣が補正後の盤面画像の 上(y < LINE_Y) なら "top"、下なら "bottom"
 SAFE_MARGIN = 30              # 盤の端からこの距離[px]より外へは進まない（外周壁に当てない）
 LINE_MARGIN = 10              # 車の先端はラインからこの距離[px]より相手側へ出さない（反則防止）
@@ -132,7 +134,7 @@ LINE_BACK_KP = 2        # 後退中のラインセンサの補正（0 にする�
 #      → 中央の白線まで後退して引く → はなす → 2 に戻る
 USE_LINE_START = True   # True: 上の流れで動く（False なら最初からカメラだけの制御）
 START_COLOR = "green"   # 最初に引く物体の色（見つからなければ正面の一番近い物体）
-HOME_LINE_Y = 100       # 自陣の「中央の白線」（中央ライン LINE_Y と平行な横線）の y[px]。実際の値に変える
+HOME_LINE_Y = 190       # 自陣の「中央の白線」（ループの下側の横線。レーンの付け根）の y[px]。動画からの推定値 → 盤面画像で確かめる
 HOME_TOL = 10           # 白線よりこれ以上[px]後ろに下がりすぎたら、前進して白線に戻る
 LINE_LOOP = True        # True: 2〜4 を競技終了までくり返す / False: 1回やったらカメラだけの制御へ
 START_SPEED = 40        # 正面の物体へ進む速度[%]
@@ -346,8 +348,11 @@ def point_ahead(car, d):
 
 
 def in_board(x, y):
+    """左右の壁と自陣の後ろの壁から SAFE_MARGIN 以上内側か
+    （ライン側は壁ではないので見ない。ラインを越えないかは our_side で調べる）"""
     m = SAFE_MARGIN
-    return m <= x <= BOARD_W - m and m <= y <= BOARD_H - m
+    back_ok = y >= m if OPP == 1 else y <= BOARD_H - m
+    return m <= x <= BOARD_W - m and back_ok
 
 
 def our_side(y, margin):
