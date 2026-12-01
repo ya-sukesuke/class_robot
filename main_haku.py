@@ -33,6 +33,7 @@ main_haku.py - ロボット綱引き 自動制御「後引き」作戦（ラズ�
   python3 main_haku.py line     ライントレースだけを LINE_TEST_TIME 秒試す（ゲイン調整用）
   python3 main_haku.py back     後退だけを LINE_TEST_TIME 秒試す（カメラ必要）
   python3 main_haku.py watch    「引かれた」判定だけを表示する（モーターは動かさない。カメラ必要）
+  python3 main_haku.py servo    サーボの角度を確かめる（o=はなす / c=つかむ / 数字=その角度）
 
   1. ノートPC で board_vision.py を起動し、四隅の指定とブロックの登録をしておく
   2. sensor モードで「白線の上 = ■」「左右の順番」が正しいか確かめる
@@ -52,10 +53,10 @@ from robot_hat import Pin, Servo
 DRY_RUN = False         # True: モーター・サーボを動かさず、判断の結果だけ表示する
 
 # --- 盤面（board_vision.py と合わせる）---
-BOARD_W, BOARD_H = 600, 300   # 補正後の盤面画像サイズ[px]
+BOARD_W, BOARD_H = 600, 300   # 補正後の盤面画像サイズ[px]。board_vision.py の BOARD_W, BOARD_H と必ず同じにする
 LINE_Y = 300                  # 中央のライン（仕切り）の y[px]。
                               # 四隅を「自陣の端」と「中央の仕切り」でクリックしているので、仕切りは補正後の画像の下端(=BOARD_H)
-                              # ※ 200 のままだと、自陣の物体（y≈330）がすべて「相手側」扱いになり、何も狙わない
+                              # ※ board_vision と BOARD_H が違うと、自陣の物体がすべて「相手側」扱いになり、何も狙わない
 OUR_SIDE = "top"              # 自陣が補正後の盤面画像の 上(y < LINE_Y) なら "top"、下なら "bottom"
 SAFE_MARGIN = 30              # 盤の端からこの距離[px]より外へは進まない（外周壁に当てない）
 LINE_MARGIN = 10              # 車の先端はラインからこの距離[px]より相手側へ出さない（反則防止）
@@ -108,8 +109,10 @@ FINE_SETTLE = 0.25      # 止まってから、カメラの位置が落ち着く
 FRONT_OFFSET = 40       # 車の中心から車体の先端（後端）までの距離[px]
 FRONT_REACH = max(FRONT_OFFSET, TIP_LEN)   # 前に一番出ている所（爪の先）までの距離[px]。ライン越え判定に使う
 SERVO_PIN = "P0"
-SERVO_OPEN = -60        # 開いた角度[度]（servo_sweep.py で確かめた値に変える）
-SERVO_CLOSE = 30        # 閉じた角度[度]
+SERVO_MIN, SERVO_MAX = 0, 90   # サーボを動かしてよい範囲[度]。どの命令でもこの外へは回さない
+SERVO_OPEN = 0          # はなす（腕が直立する）角度[度]
+SERVO_CLOSE = 90        # つかむ（腕を下ろす）角度[度]
+#   ※ 直立と下ろすが逆なら、SERVO_OPEN と SERVO_CLOSE を入れ替える（python3 main_haku.py servo で確かめる）
 SERVO_WAIT = 0.6        # サーボが動き終わるまで待つ時間[秒]
 
 # --- 引き返す（後退）---
@@ -133,14 +136,18 @@ LINE_BACK_KP = 2        # 後退中のラインセンサの補正（0 にする�
 #   4. 90度回って、ライントレース＋カメラで car_pos_obj まで進む → つかむ
 #      → 中央の白線まで後退して引く → はなす → 2 に戻る
 USE_LINE_START = True   # True: 上の流れで動く（False なら最初からカメラだけの制御）
-START_COLOR = "green"   # 最初に引く物体の色（見つからなければ正面の一番近い物体）
-HOME_LINE_Y = 190       # 自陣の「中央の白線」（ループの下側の横線。レーンの付け根）の y[px]。動画からの推定値 → 盤面画像で確かめる
-HOME_TOL = 10           # 白線よりこれ以上[px]後ろに下がりすぎたら、前進して白線に戻る
+START_TARGET = ""       # 最初に引く物体の名前（board_vision で登録した名前。例: "green1"）。空なら START_COLOR で選ぶ
+START_COLOR = "green"   # 最初に引く物体の色（START_TARGET が空のとき。見つからなければ正面の一番近い物体）
+START_USE_LINE = True   # True: レーンの付け根（中央の白線）までカメラで進み、そこからレーンをライントレースして取る
+                        # False: カメラだけで物体へ進む（前の動き）
+HOME_LINE_Y = 143       # 自陣の「中央の白線」（ループの下側の横線。レーンの付け根）の y[px]。
+                        # 動画からの推定値（BOARD_H=300 のとき）→ 盤面画像で確かめる。BOARD_H を変えたらこれも変える
+HOME_TOL = 4            # 白線よりこれ以上[px]後ろにいたら、前進して白線に戻る（大きいとセンサが白線に乗らない）
 LINE_LOOP = True        # True: 2〜4 を競技終了までくり返す / False: 1回やったらカメラだけの制御へ
 START_SPEED = 40        # 正面の物体へ進む速度[%]
 FRONT_CONE_DEG = 25     # 車の正面からこの角度[度]以内にある物体を「正面の物体」とする
-START_FIND_TIME = 2.0   # 正面の物体をこの秒数探しても見つからなければ、つかむのを飛ばす
-START_GO_TIME = 5.0     # 正面の物体へ進むのにこの秒数かかったら諦める
+START_FIND_TIME = 5.0   # 最初の物体をこの秒数探しても見つからなければ、つかむのを飛ばす
+START_GO_TIME = 8.0     # 最初の物体（またはレーンの付け根）へ進むのにこの秒数かかったら諦める
 BACK_LINE_TIME = 5.0    # 中央の白線まで後退する最大時間[秒]
 LINE_SPEED = 35         # 中央の白線に沿って横へ動く速度[%]
 X_TOL = 10              # レーンの x とのずれがこれ以下[px]なら「x が合った」
@@ -158,6 +165,7 @@ LINE_LOST_TIME = 0.3    # 線を見失ってもこの秒数は直前の曲がり
 CROSS_COUNT = 3         # 白のセンサがこの個数以上なら「横線（交差点）」→ 真っすぐ進む
 MIN_SPEED = 25          # これより遅いとTTモーターが回らない[%]
 LINE_TEST_TIME = 4.0    # line / back モードで走る時間[秒]
+LINE_PRINT = 0.5        # ライントレース中、この秒数ごとに「ラインが見えているか」を表示する
 
 # --- その他 ---
 MATCH_TIME = 120        # 競技時間[秒]。これを過ぎたら止まる
@@ -210,6 +218,15 @@ def turn_step(err):
         stop()
 
 
+def servo_to(a):
+    """サーボを角度 a[度] にする（SERVO_MIN〜SERVO_MAX に収める）"""
+    a = max(SERVO_MIN, min(SERVO_MAX, a))
+    if DRY_RUN or servo is None:
+        print(f"  [サーボ] {a}°")
+        return
+    servo.angle(a)
+
+
 def servo_off():
     """サーボを開いてから信号を止める（力を抜く）
     ※ PWM はロボットHAT のマイコンが出し続けるので、プログラムが終わっても
@@ -217,7 +234,7 @@ def servo_off():
     if DRY_RUN or servo is None:
         return
     try:
-        servo.angle(SERVO_OPEN)             # つかんだまま終わらないよう、先に開く
+        servo_to(SERVO_OPEN)                # つかんだまま終わらないよう、先に腕を上げる
         time.sleep(SERVO_WAIT)
         servo.pulse_width_percent(0)        # パルスを出さない → サーボが止まって力が抜ける
     except Exception as e:                  # 終了処理なので、失敗しても止まらずに表示だけ
@@ -228,7 +245,7 @@ def gripper(close):
     if DRY_RUN:
         print("  [サーボ]", "閉じる" if close else "開く")
         return
-    servo.angle(SERVO_CLOSE if close else SERVO_OPEN)
+    servo_to(SERVO_CLOSE if close else SERVO_OPEN)
     time.sleep(SERVO_WAIT)
 
 
@@ -253,9 +270,18 @@ class LineFollower:
         self.last_pos = 0.0     # 最後に見えた線のずれ（左 −, 右 +）
         self.t_seen = 0.0       # 最後に線が見えた時刻
         self.cross = False      # 今、横線の上か
+        self.status = ""        # 最後の動作の説明（表示用）
+        self.n = self.n_line = 0    # forward を呼んだ回数 / そのうちラインが見えていた回数
 
     def reset(self):
         self.last_pos, self.t_seen = 0.0, time.time()
+        self.n = self.n_line = 0
+
+    def summary(self):
+        """ライントレース中、実際にラインが見えていた割合（ライントレースが効いているかの目安）"""
+        if self.n == 0:
+            return "ライントレースしていない"
+        return f"ラインが見えていた割合 {100 * self.n_line / self.n:.0f}%（{self.n_line}/{self.n}）"
 
     def read(self):
         """線のずれを返す。見えなければ None"""
@@ -275,7 +301,9 @@ class LineFollower:
         """前進しながら線に沿う。cam_err はカメラで見た目標へのずれ[度]（無ければ None）
         戻り値: 状態の説明"""
         pos = self.read()
+        self.n += 1
         if pos is not None:
+            self.n_line += 1
             st = f"ライン ずれ{pos:+.1f}"
         elif time.time() - self.t_seen < LINE_LOST_TIME or cam_err is None:
             pos = self.last_pos             # 一瞬の見失い → 直前の曲がり方を続ける
@@ -284,10 +312,12 @@ class LineFollower:
             e = 0 if abs(cam_err) < HEAD_DEADBAND else cam_err
             diff = clamp(KP * e, speed)
             drive_lr(speed + diff, speed - diff)
-            return f"ラインなし→カメラで直進 ずれ{cam_err:+.0f}°"
+            self.status = f"ラインなし→カメラで直進 ずれ{cam_err:+.0f}°"
+            return self.status
         # 内側の車輪は「止まる」まで。逆回転はさせない（その場旋回するとフラフラするため）
         diff = clamp(LINE_KP * pos, speed)
         drive_lr(speed + diff, speed - diff)
+        self.status = st
         return st
 
     def backward(self, speed, head_err=None, use_line=True):
@@ -491,9 +521,17 @@ class Watcher:
 watch = Watcher()
 
 
+_size_warned = False
+
+
 def sense():
     """最新の (車, 物体) を取り、ブロックの見張りも更新する"""
+    global _size_warned
     car, objs = car_receiver.get_location()
+    if not _size_warned and any(o["y"] > BOARD_H or o["x"] > BOARD_W for o in objs.values()):
+        _size_warned = True             # 盤面サイズの設定違いは「何も狙わない」原因になるので一度だけ警告
+        print(f"！！ 盤面の外 (y > {BOARD_H}) の物体が届いた。board_vision.py と main_haku.py の "
+              f"BOARD_W, BOARD_H が同じか確かめる")
     watch.update(objs)
     return car, objs
 
@@ -613,14 +651,26 @@ def back_to_line(fix_overshoot=True):
         return at_home_line(c)
 
     back_straight(BACK_LINE_TIME, reached)
-    if not fix_overshoot:
-        return
+    if fix_overshoot:
+        forward_to_line()
 
-    # 白線より後ろにいたら前進して白線に戻る
+
+def behind_line(c):
+    """車の中心が中央の白線より HOME_TOL 以上 後ろ（自陣の奥側）にいるか"""
+    return (c["y"] - HOME_LINE_Y) * OPP < -HOME_TOL
+
+
+def forward_to_line():
+    """白線より後ろにいたら、ラインの方を向いたまま前進して白線に戻る
+    （白線に沿って横へライントレースするには、車の中心が白線の上にいる必要がある）"""
     t0 = time.time()
     while not time_up() and time.time() - t0 < BACK_LINE_TIME:
         c, _ = sense()
-        if c is None or (c["y"] - HOME_LINE_Y) * OPP >= -HOME_TOL:
+        if c is None:                   # 一瞬見えないだけなら止まって待つ
+            stop()
+            time.sleep(LOOP_DT)
+            continue
+        if not behind_line(c):
             break
         e = face_err(c)
         diff = clamp(KP * (0 if abs(e) < HEAD_DEADBAND else e), MIN_SPEED)
@@ -701,31 +751,82 @@ def hold_if_near(car, last_obj, line):
     return last_obj if grab_rest(car, last_obj, line) < GRAB_SLOW_DIST else None
 
 
+def pick_first(car, objs):
+    """最初に引く物体を選ぶ。START_TARGET（名前）→ START_COLOR（色）→ 正面の物体 の順に探す
+    ※ 名前・色で選ぶときは車が見えていなくてもよい（車の検出が不安定でも、まず目標を決められるように）"""
+    cands = [o for o in objs.values() if o["id"] not in SKIP_NAMES and our_side(o["y"], 0)]
+    if START_TARGET:
+        return START_TARGET if any(o["id"] == START_TARGET for o in cands) else None
+
+    def near(o):        # 車が見えていれば車に近い順、見えなければ自陣寄り（取りやすい）順
+        return aim(car, o["x"], o["y"])[0] if car is not None else (o["y"] - LINE_Y) * OPP
+
+    color = [o for o in cands if o.get("color") == START_COLOR]
+    if color:
+        return min(color, key=near)["id"]
+    if car is not None:
+        front = [o for o in cands if abs(aim(car, o["x"], o["y"])[1]) <= FRONT_CONE_DEG]
+        if front:
+            return min(front, key=near)["id"]
+    return None
+
+
+def go_to(x, y, timeout):
+    """点(x, y) へカメラで進む。STAGE_TOL 以内に着いたら True"""
+    t0 = last = time.time()
+    while not time_up() and time.time() - t0 < timeout:
+        car, _ = sense()
+        if car is None:
+            stop()
+            if time.time() - last > 1:
+                print("  車が見えないので待つ")
+                last = time.time()
+            time.sleep(LOOP_DT)
+            continue
+        d, _ = aim(car, x, y)
+        if d <= STAGE_TOL:
+            stop()
+            return True
+        _, _, act = steer_to(car, x, y)
+        if time.time() - last > 1:
+            print(f"  ({x:.0f},{y:.0f}) へ 残り {d:.0f}px {act}")
+            last = time.time()
+        time.sleep(LOOP_DT)
+    stop()
+    return False
+
+
 def grab_front():
-    """1. 最初の物体（START_COLOR）へカメラで進み、つかむ→引く→はなす→中央の白線まで後退"""
-    print(f"最初の物体（{START_COLOR}）を探す")
-    target, t0 = None, time.time()
-    while target is None and time.time() - t0 < START_FIND_TIME:
+    """1. 最初の物体へ進み、つかむ→引く→はなす→中央の白線まで後退
+    START_USE_LINE=True : レーンの付け根（中央の白線の上）までカメラで進み、そこからレーンをライントレース
+    START_USE_LINE=False: カメラだけで物体へ進む"""
+    want = START_TARGET or START_COLOR
+    print(f"最初の物体（{want}）を探す")
+    target, t0, last = None, time.time(), 0
+    while target is None and time.time() - t0 < START_FIND_TIME and not time_up():
         car, objs = sense()
-        if car is not None:
-            color, front = [], []
-            for o in objs.values():
-                if o["id"] in SKIP_NAMES or not our_side(o["y"], 0):
-                    continue
-                d, e = aim(car, o["x"], o["y"])
-                if o.get("color") == START_COLOR:
-                    color.append((d, o["id"]))
-                if abs(e) <= FRONT_CONE_DEG:
-                    front.append((d, o["id"]))
-            if color or front:
-                target = min(color or front)[1]   # 指定の色を優先。無ければ正面で一番近いもの
+        target = pick_first(car, objs)
+        if target is None and time.time() - last > 1:   # 見つからない理由が分かるように表示
+            last = time.time()
+            seen = ", ".join(f"{o['id']}({o.get('color')}, y={o['y']})" for o in objs.values()) or "なし"
+            print(f"  見えている物体: {seen}  車: {'なし' if car is None else '見えている'}")
         time.sleep(LOOP_DT)
     if target is None:
         print("最初の物体が見つからない → 中央の白線へ")
         back_to_line()
         return
 
-    print(f"{target} へ進む")
+    if START_USE_LINE:
+        _, objs = sense()
+        obj = objs.get(target)
+        if obj is not None:
+            lane = lane_of(obj["x"])
+            print(f"{target} のレーンの付け根 ({lane:.0f},{HOME_LINE_Y}) へカメラで進む")
+            if go_to(lane, HOME_LINE_Y, START_GO_TIME) and align_y(target):
+                return
+            print("  ライントレースで取れなかった → カメラだけで近づく")
+
+    print(f"{target} へカメラで進む")
     t0 = t_lost = time.time()
     last_obj = None
     while not time_up():
@@ -782,6 +883,13 @@ def align_x(target):
     obj = objs.get(target)
     if car is None or obj is None:
         return False
+    if behind_line(car):        # はなした後に下がった分、白線へ戻る（横を向いたときセンサが白線に乗るように）
+        print("  白線まで前進して戻る")
+        forward_to_line()
+        car, objs = sense()
+        obj = objs.get(target)
+        if car is None or obj is None:
+            return False
     lane = lane_of(obj["x"])
     if abs(lane - car["x"]) <= X_TOL:
         return True
@@ -792,6 +900,7 @@ def align_x(target):
         return False
     lf.reset()
     t0 = t_lost = time.time()
+    last = 0
     while not time_up() and time.time() - t0 < ALIGN_TIME:
         car, _ = sense()
         obj, t_lost = track(target, t_lost)
@@ -806,16 +915,19 @@ def align_x(target):
         rest = (lane - car["x"]) * sgn                  # レーンまでの残り[px]（− なら行き過ぎ）
         if rest <= X_TOL:
             stop()
-            print("  x が合った")
+            print("  x が合った /", lf.summary())
             return True
         if not safe_ahead(car):
             print("  前方が壁に近い")
             break
         speed = LINE_SPEED if rest > X_SLOW_DIST else MIN_SPEED
         lf.forward(speed, cam_err=wrap180(ang - car["angle"]) * TURN_SIGN)
+        if time.time() - last > LINE_PRINT:
+            print(f"  [ライン] {lf.status}  残り {rest:.0f}px")
+            last = time.time()
         time.sleep(LOOP_DT)
     stop()
-    print("  x 合わせ失敗")
+    print("  x 合わせ失敗 /", lf.summary())
     return False
 
 
@@ -827,7 +939,7 @@ def align_y(target):
         return False
     lf.reset()
     t0 = t_lost = time.time()
-    last_obj = None
+    last_obj, last = None, 0
     while not time_up() and time.time() - t0 < ALIGN_TIME:
         car, _ = sense()
         obj, t_lost = track(target, t_lost, hold_if_near(car, last_obj, True))
@@ -839,14 +951,19 @@ def align_y(target):
             continue
         last_obj = obj
         _, e = aim(car, obj["x"], obj["y"])
+        line_info = lf.summary()                # つかむ前の時点のライン使用状況
         r = reach_and_pull(target, car, obj, e, line=True)
         if r == "done":
+            print("  y 合わせ完了 /", line_info)
             return True
         if r == "fail":
             break
+        if time.time() - last > LINE_PRINT:
+            print(f"  [ライン] {lf.status}  残り {grab_rest(car, obj):.0f}px")
+            last = time.time()
         time.sleep(LOOP_DT)
     stop()
-    print("  y 合わせ失敗")
+    print("  y 合わせ失敗 /", lf.summary())
     return False
 
 
@@ -1024,6 +1141,7 @@ def line_test():
             last = time.time()
         time.sleep(0.02)
     stop()
+    print(lf.summary())
 
 
 def back_test():
@@ -1032,6 +1150,22 @@ def back_test():
     time.sleep(1)
     print(f"{LINE_TEST_TIME}秒 真っすぐ後退します")
     back_straight(LINE_TEST_TIME)
+
+
+def servo_check():
+    """サーボの角度を確かめる。o=はなす(直立) / c=つかむ / 数字=その角度 / q=終了"""
+    print(f"範囲 {SERVO_MIN}〜{SERVO_MAX}°  o: はなす({SERVO_OPEN}°)  c: つかむ({SERVO_CLOSE}°)  数字: その角度  q: 終了")
+    while True:
+        k = input("> ").strip()
+        if k == "q":
+            return
+        if k in ("o", "c"):
+            gripper(k == "c")
+        else:
+            try:
+                servo_to(float(k))
+            except ValueError:
+                print("o / c / 数字 / q を入力")
 
 
 def watch_check():
@@ -1054,7 +1188,7 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "auto"
     try:
         {"auto": main, "sensor": sensor_check, "line": line_test, "back": back_test,
-         "watch": watch_check}[mode]()
+         "watch": watch_check, "servo": servo_check}[mode]()
     except KeyboardInterrupt:
         print("\n中断されました。")
     finally:
