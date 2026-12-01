@@ -22,3 +22,8 @@ if __name__ == "__main__":
                     time.sleep(0.1)
     except KeyboardInterrupt:
         print("終了")
+    finally:
+        # PWM はロボットHAT が出し続けるので、信号を止めないと終了後も力が入ったままになる
+        servo.angle(-90)
+        time.sleep(0.5)
+        servo.pulse_width_percent(0)

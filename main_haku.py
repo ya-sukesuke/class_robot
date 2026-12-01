@@ -32,6 +32,7 @@ main_haku.py - ロボット綱引き 自動制御「後引き」作戦（ラズ�
   python3 main_haku.py sensor   ラインセンサの値を表示するだけ（まずこれで確認！）
   python3 main_haku.py line     ライントレースだけを LINE_TEST_TIME 秒試す（ゲイン調整用）
   python3 main_haku.py back     後退だけを LINE_TEST_TIME 秒試す（カメラ必要）
+  python3 main_haku.py watch    「引かれた」判定だけを表示する（モーターは動かさない。カメラ必要）
 
   1. ノートPC で board_vision.py を起動し、四隅の指定とブロックの登録をしておく
   2. sensor モードで「白線の上 = ■」「左右の順番」が正しいか確かめる
@@ -64,6 +65,8 @@ PULLED_DIST = 25        # 一番自陣寄りにあった位置から、これ以
 BLOCK_LINE_MARGIN = 20  # ラインからこの距離[px]以内のブロックは、相手コートに入る恐れがあるので狙わない
 COOLDOWN = 3.0          # 引き返した後、同じブロックをこの秒数は狙わない
 SKIP_NAMES = []         # 狙わないブロックの名前（例: ["object3"]）
+WATCH_X_TOL = 40        # x のずれがこれ以内[px]で同じ色なら「同じブロック」とみなす（番号が変わっても追える）
+WATCH_PRINT = 1.0       # 見張り中、この秒数ごとに一番動いたブロックとその判定を表示する
 
 # --- 最初の待機位置 ---
 STANDBY_X = BOARD_W // 2                 # 最初に待機する場所[px]（自陣の真ん中あたり）
@@ -203,6 +206,20 @@ def turn_step(err):
     if abs(err) <= SPIN_SLOW_DEG:
         time.sleep(SPIN_PULSE)
         stop()
+
+
+def servo_off():
+    """サーボを開いてから信号を止める（力を抜く）
+    ※ PWM はロボットHAT のマイコンが出し続けるので、プログラムが終わっても
+      最後の角度で力が入ったままになる。終了時に必ず呼ぶ"""
+    if DRY_RUN or servo is None:
+        return
+    try:
+        servo.angle(SERVO_OPEN)             # つかんだまま終わらないよう、先に開く
+        time.sleep(SERVO_WAIT)
+        servo.pulse_width_percent(0)        # パルスを出さない → サーボが止まって力が抜ける
+    except Exception as e:                  # 終了処理なので、失敗しても止まらずに表示だけ
+        print("サーボの停止に失敗:", e)
 
 
 def gripper(close):
@@ -388,31 +405,82 @@ def steer_to(car, x, y):
 
 # ---------------- ブロックの見張り ----------------
 class Watcher:
-    """各ブロックの「一番自陣寄りにあった位置」を覚えておき、相手側へ動いた量を調べる"""
+    """各ブロックの「一番自陣寄りにあった位置」を覚えておき、相手側へ動いた量を調べる
+    ※ board_vision の番号（object1 …）は、速く引かれたり隠れたりすると別の番号に変わる。
+      番号で覚えると、引かれた瞬間に「新しい物体」扱いになって動いた量が 0 に戻ってしまうので、
+      番号ではなく「色 ＋ x 座標」で同じブロックを見分ける（ブロックはレーンに沿って y 方向に動く前提）"""
 
     def __init__(self):
-        self.best = {}        # name -> 一番自陣寄りだった y
-        self.cool = {}        # name -> この時刻までは狙わない
+        self.tracks = []      # 1ブロック1つ: {"color", "x", "best"（一番自陣寄りだった y）, "id"（今の番号）, "cool"}
+        self.by_id = {}       # 今の番号 -> track
 
     def update(self, objs):
-        for name, o in objs.items():
-            b = self.best.get(name)
-            if b is None or (o["y"] - b) * OPP < 0:
-                self.best[name] = o["y"]
+        # 同じ色で x が近い記録と 1対1 で対応づける（近い順に確定）
+        pairs = []
+        for o in objs.values():
+            for i, t in enumerate(self.tracks):
+                dx = abs(o["x"] - t["x"])
+                if t["color"] == o.get("color") and dx <= WATCH_X_TOL:
+                    pairs.append((dx, o["id"], i))
+        by_id, used_t = {}, set()
+        for _, oid, i in sorted(pairs):
+            if oid in by_id or i in used_t:
+                continue
+            by_id[oid] = self.tracks[i]
+            used_t.add(i)
+        for o in objs.values():
+            t = by_id.get(o["id"])
+            if t is None:                       # 初めて見たブロック
+                t = {"color": o.get("color"), "x": o["x"], "best": o["y"], "cool": 0}
+                self.tracks.append(t)
+                by_id[o["id"]] = t
+            t["x"], t["id"] = o["x"], o["id"]
+            if (o["y"] - t["best"]) * OPP < 0:
+                t["best"] = o["y"]
+        self.by_id = by_id
 
     def loss(self, o):
         """一番自陣寄りだった位置から、相手側へ動いた量[px]"""
-        return (o["y"] - self.best.get(o["id"], o["y"])) * OPP
+        t = self.by_id.get(o["id"])
+        return 0 if t is None else (o["y"] - t["best"]) * OPP
+
+    def set_cool(self, oid, until):
+        """このブロックを until の時刻まで狙わない"""
+        t = self.by_id.get(oid)
+        if t is not None:
+            t["cool"] = until
+
+    def reason(self, o, now):
+        """このブロックを狙わない理由（狙うなら None）"""
+        loss = self.loss(o)
+        t = self.by_id.get(o["id"])
+        if loss < PULLED_DIST:
+            return f"動いた量が足りない {loss:.0f}/{PULLED_DIST}px"
+        if o["id"] in SKIP_NAMES:
+            return "SKIP_NAMES に入っている"
+        if t is not None and now < t["cool"]:
+            return f"クールダウン中 あと{t['cool'] - now:.1f}s"
+        if not in_board(o["x"], o["y"]):
+            return f"盤の端に近すぎる（SAFE_MARGIN={SAFE_MARGIN}px）"
+        if not our_side(o["y"], BLOCK_LINE_MARGIN):
+            return f"ラインに近すぎる／越えた（BLOCK_LINE_MARGIN={BLOCK_LINE_MARGIN}px）"
+        return None
 
     def pulled(self, objs, now):
         """相手に引かれているブロック（引かれた量が多い順）"""
-        res = [o for o in objs.values()
-               if self.loss(o) >= PULLED_DIST
-               and o["id"] not in SKIP_NAMES
-               and now >= self.cool.get(o["id"], 0)
-               and in_board(o["x"], o["y"])
-               and our_side(o["y"], BLOCK_LINE_MARGIN)]
+        res = [o for o in objs.values() if self.reason(o, now) is None]
         return sorted(res, key=self.loss, reverse=True)
+
+    def report(self, objs, now):
+        """各ブロックの状態を 1 行ずつ（確認用）"""
+        lines = []
+        for o in sorted(objs.values(), key=self.loss, reverse=True):
+            t = self.by_id.get(o["id"])
+            best = "-" if t is None else f"{t['best']:.0f}"
+            r = self.reason(o, now) or "★ 狙う"
+            lines.append(f"  {o['id']:>9} {o.get('color', ''):>6} x={o['x']:>3} y={o['y']:>3} "
+                         f"自陣寄りの最高 y={best:>3} 引かれた量 {self.loss(o):+4.0f}px  {r}")
+        return lines
 
 
 watch = Watcher()
@@ -521,7 +589,7 @@ def pull_and_release(target, on_lane=True):
     print("はなす")
     gripper(False)
     back_off(hold, on_lane)
-    watch.cool[target] = time.time() + COOLDOWN
+    watch.set_cool(target, time.time() + COOLDOWN)
 
 
 # ---------------- スタート直後：中央の白線を使う作戦 ----------------
@@ -684,13 +752,21 @@ def wait_pulled():
     """2. 中央の白線の上で、相手に引かれた物体が出るまで待つ。物体の名前を返す（時間切れなら None）"""
     print("相手に引かれた物体を見張り中")
     turn_to(FACE_LINE_ANGLE)
+    last_print = 0
     while not time_up():
         _, objs = sense()
-        pulled = watch.pulled(objs, time.time())
+        now = time.time()
+        pulled = watch.pulled(objs, now)
         if pulled:
             o = pulled[0]
             print(f"{o['id']} が {watch.loss(o):.0f}px 引かれた → 取り返しに行く")
             return o["id"]
+        if now - last_print > WATCH_PRINT:      # 反応しない理由が分かるように、一番動いたブロックを表示
+            last_print = now
+            if not objs:
+                print("  物体のデータが来ていない（board_vision.py を確認）")
+            else:
+                print(watch.report(objs, now)[0])
         time.sleep(LOOP_DT)
     return None
 
@@ -777,7 +853,7 @@ def line_start():
         if target is None:
             return
         if not (align_x(target) and align_y(target)):
-            watch.cool[target] = time.time() + COOLDOWN     # 失敗したらしばらく狙わない
+            watch.set_cool(target, time.time() + COOLDOWN)     # 失敗したらしばらく狙わない
             back_to_line()
         if not LINE_LOOP:
             return
@@ -893,7 +969,7 @@ def main():
                             state = "GRAB"
                             msg = "前方がラインに近いのでここでつかむ"
                         else:
-                            watch.cool[target] = now + COOLDOWN
+                            watch.set_cool(target, now + COOLDOWN)
                             state = "STANDBY"
                             standby = clamp_point(car["x"], car["y"])
                             msg = "前方がラインに近く届かない → 諦める"
@@ -953,11 +1029,29 @@ def back_test():
     back_straight(LINE_TEST_TIME)
 
 
+def watch_check():
+    """引かれた判定の確認（モーターは動かさない）。ブロックを手で動かして「★ 狙う」になるか見る"""
+    car_receiver.start()
+    print(f"ブロックを相手側へ {PULLED_DIST}px 以上動かすと「★ 狙う」になるはず。Ctrl+C で終了")
+    while True:
+        _, objs = sense()
+        now = time.time()
+        print(f"--- {time.strftime('%H:%M:%S')}  見えている物体 {len(objs)} 個")
+        for line in watch.report(objs, now):
+            print(line)
+        time.sleep(0.5)
+
+
 if __name__ == "__main__":
+    import signal
+    # kill などで止められたときも finally を通して、モーターとサーボを止める
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     mode = sys.argv[1] if len(sys.argv) > 1 else "auto"
     try:
-        {"auto": main, "sensor": sensor_check, "line": line_test, "back": back_test}[mode]()
+        {"auto": main, "sensor": sensor_check, "line": line_test, "back": back_test,
+         "watch": watch_check}[mode]()
     except KeyboardInterrupt:
         print("\n中断されました。")
     finally:
         stop()          # どの経路で抜けても必ずモーターを止める
+        servo_off()     # サーボも開いて力を抜く（しないと終了後も力が入ったまま）
