@@ -9,9 +9,10 @@ main.py からの使い方:
 
   car  : {"text": "car1", "x": 300, "y": 80, "angle": -90.0}
          見えていない／データが古いときは None
-  objs : {"object1": {"id": "object1", "color": "red", "x": 120, "y": 250,
-                      "crossed": true, "registered": false, "rgb": [...]}, ...}
-         objs["object3"] のように名前で取り出せる。データが古いときは {}
+  objs : {"green1": {"id": "green1", "color": "green", "x": 120, "y": 250,
+                      "crossed": true, "registered": true, "rgb": [...]}, ...}
+         objs["green1"] のように名前で取り出せる。データが古いときは {}
+         ※ board_vision で登録した物体だけが届く（未登録の物体は送られない）
 
   x, y : 補正後の盤面の座標[px]。左上が(0,0)、右が x、下が y
   angle: 車の向き[度]。右=0, 下=+90, 上=-90, 左=180

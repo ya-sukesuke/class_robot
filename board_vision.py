@@ -37,8 +37,7 @@ CAR_MARKER = "auto"           # 車の目印: "aruco"（推奨・小さくても
 ARUCO_ID = 0                  # 車に貼る ArUcoマーカーの ID（DICT_4X4_50）。これ以外のIDは無視する
 CAR_ANGLE_OFFSET = 0          # マーカー(QR)の上辺が車のどちらを向いているか: 前=0, 左=90, 右=-90, 後ろ=180
                               # （QRの中身は何でもOK。読んだ文字列は "text" として送るだけ）
-TRACK_DIST = 60               # 未登録の物体：前フレームからこの距離[px]以内なら同じ番号を引き継ぐ
-TRACK_TIMEOUT = 3.0           # 未登録の物体：見えなくなってもこの秒数は番号を保持
+SELECT_DIST = 40              # 未登録の物体を選択中、この距離[px]以内に動いたものは同じ物体として選択し続ける
 PORT = 8000
 CONF = "board_config.json"    # 四隅・登録物体の保存先
 SNAP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "snapshots")   # 画像保存ボタンの保存先
@@ -90,7 +89,8 @@ tlock = threading.Lock()       # 追跡データ（tracker・登録）用
 jpgs = {"raw": None, "board": None, "mask": None}
 result = {}
 latest_dets = []              # クリック登録用（直近フレームの物体と輪郭）
-selected_id = None            # ブラウザで選択中の物体の名前（映像に白丸で表示）
+# ブラウザで選択中の物体（映像に白丸で表示）。登録済みなら id に名前、未登録なら id=None で位置 x, y で追う
+selected = {"id": None, "x": None, "y": None}
 
 def order(pts):
     """4点を 左上, 右上, 右下, 左下 の順に並べる（クリック順は自由）"""
@@ -113,76 +113,33 @@ def classify(rgb):
     return best
 
 class Tracker:
-    """・登録した物体（名前つき）：同じ色の中で一番近いものに対応づけて追跡
-       ・未登録の物体：左から object1, object2 ... と自動で通し番号（登録名と重ならない番号）"""
+    """登録した物体（名前つき）を、同じ色の中で一番近いものに対応づけて追跡する
+    未登録の物体には名前を付けない（id=None。画面に表示するだけで、ラズパイには送らない）"""
     def __init__(self):
         self.pos = {}          # 登録物体の最後に見えた位置  name -> (x, y)
-        self.auto = {}         # 未登録物体  "object1" -> {"color", "no", "x", "y", "t"}
-        self.renumber_req = False
-
-    @staticmethod
-    def _greedy(pairs):
-        """(距離, 検出index, キー) を近い順に1対1で確定"""
-        used_d, used_k, res = set(), set(), []
-        for _, i, k in sorted(pairs):
-            if i in used_d or k in used_k:
-                continue
-            used_d.add(i); used_k.add(k); res.append((i, k))
-        return res
 
     def update(self, dets):
-        now = time.time()
-        # 1) 登録済みの物体
         pairs = []
         for i, d in enumerate(dets):
+            d["id"], d["registered"] = None, False
             for o in cfg["objects"]:
                 if o["color"] == d["color"]:
                     px, py = self.pos.get(o["name"], (o["x"], o["y"]))
                     pairs.append((np.hypot(d["x"] - px, d["y"] - py), i, o["name"]))
+        # 近い順に 1対1 で確定
         used_d, seen = set(), set()
-        for i, name in self._greedy(pairs):
+        for _, i, name in sorted(pairs):
+            if i in used_d or name in seen:
+                continue
             used_d.add(i); seen.add(name)
             dets[i]["id"], dets[i]["registered"] = name, True
             self.pos[name] = (dets[i]["x"], dets[i]["y"])
 
-        # 2) 未登録の物体：前フレームの近い同色物体の番号を引き継ぐ
-        reg_names = {o["name"] for o in cfg["objects"]}
-        if self.renumber_req:          # 番号の振り直し → 今の位置で左から付け直す
-            self.auto, self.renumber_req = {}, False
-        self.auto = {k: v for k, v in self.auto.items()
-                     if now - v["t"] < TRACK_TIMEOUT and k not in reg_names}
-        rest = [i for i in range(len(dets)) if i not in used_d]
-        pairs = []
-        for i in rest:
-            for k, t in self.auto.items():
-                if t["color"] == dets[i]["color"]:
-                    dist = np.hypot(dets[i]["x"] - t["x"], dets[i]["y"] - t["y"])
-                    if dist < TRACK_DIST:
-                        pairs.append((dist, i, k))
-        for i, k in self._greedy(pairs):
-            used_d.add(i)
-            self._auto_set(dets[i], k, self.auto[k]["no"], now)
-        # 新しく現れた物体：左→右の順に、空いている一番小さい番号（object1, object2 ...）
-        for i in sorted([i for i in rest if i not in used_d], key=lambda i: (dets[i]["x"], dets[i]["y"])):
-            taken = reg_names | set(self.auto)
-            no = 1
-            while f"object{no}" in taken:
-                no += 1
-            self._auto_set(dets[i], f"object{no}", no, now)
-
         names = [o["name"] for o in cfg["objects"]]
         missing = [n for n in names if n not in seen]
-        def order_key(d):              # object1, object2 ... の番号順。独自の名前は後ろに登録順
-            n = d["id"][6:] if d["id"].startswith("object") else ""
-            if n.isdigit():
-                return (0, int(n))
-            return (1, names.index(d["id"]) if d["registered"] else 0)
-        dets.sort(key=order_key)
+        # 登録済みは登録順、未登録は左から
+        dets.sort(key=lambda d: (0, names.index(d["id"]), 0) if d["registered"] else (1, d["x"], d["y"]))
         return dets, missing
-
-    def _auto_set(self, d, key, no, now):
-        d["id"], d["registered"] = key, False
-        self.auto[key] = {"color": d["color"], "no": no, "x": d["x"], "y": d["y"], "t": now}
 
     def forget(self, name=None):
         if name is None:
@@ -303,6 +260,33 @@ def detect_car(frame, M, corners):
             "angle": round(ang, 1), "pts": p, "front": front, "raw_pts": pts,
             "qr_px": round(qr_state["size"]), "kind": kind}
 
+def put_label(img, text, org, fg=(255, 255, 255), bg=(30, 30, 30), scale=0.5, thick=1):
+    """背景つきの文字（映像の上でも読みやすいように）"""
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (w, h), b = cv2.getTextSize(text, font, scale, thick)
+    x, y = int(org[0]), int(org[1])
+    x = max(0, min(img.shape[1] - w - 6, x))
+    y = max(h + 4, min(img.shape[0] - b - 2, y))
+    cv2.rectangle(img, (x - 3, y - h - 4), (x + w + 3, y + b + 1), bg, -1)
+    cv2.putText(img, text, (x, y), font, scale, fg, thick, cv2.LINE_AA)
+
+
+def follow_selected(dets):
+    """未登録の物体を選択中なら、動いても近い物体を追って選択し続ける。選択中の物体を返す"""
+    if selected["id"] is not None:
+        return next((d for d in dets if d["id"] == selected["id"]), None)
+    if selected["x"] is None:
+        return None
+    cand = [d for d in dets if not d["registered"]]
+    if not cand:
+        return None
+    d = min(cand, key=lambda d: np.hypot(d["x"] - selected["x"], d["y"] - selected["y"]))
+    if np.hypot(d["x"] - selected["x"], d["y"] - selected["y"]) > SELECT_DIST:
+        return None
+    selected["x"], selected["y"] = d["x"], d["y"]
+    return d
+
+
 def loop():
     global latest_dets, latest_frame
     if sys.platform.startswith("win"):
@@ -348,19 +332,23 @@ def loop():
         chroma_min = cfg["chroma_min"]
 
         raw = cv2.resize(frame, (RAW_VIEW_W, int(frame.shape[0] / raw_scale)))   # 表示用に縮小
-        for i, (x, y) in enumerate(corners4):
-            x, y = int(x / raw_scale), int(y / raw_scale)
-            cv2.circle(raw, (x, y), 5, (0, 0, 255), -1)
-            cv2.putText(raw, str(i + 1), (x + 6, y - 6), font, 0.6, (0, 0, 255), 2)
+        pts = [(int(x / raw_scale), int(y / raw_scale)) for x, y in corners4]
+        if len(pts) == 4:
+            cv2.polylines(raw, [np.array(order(pts), np.int32)], True, (80, 220, 120), 1, cv2.LINE_AA)
+        for i, (x, y) in enumerate(pts):
+            cv2.circle(raw, (x, y), 7, (255, 255, 255), -1, cv2.LINE_AA)
+            cv2.circle(raw, (x, y), 5, (60, 60, 230), -1, cv2.LINE_AA)
+            put_label(raw, str(i + 1), (x + 10, y - 8), bg=(60, 60, 230))
 
-        out = {"objects": [], "missing": [], "car": None}
+        out = {"objects": [], "missing": [], "car": None, "unregistered": [], "selected": None,
+               "corners": len(corners4)}
         dets = []
         if len(corners4) == 4:
             M = cv2.getPerspectiveTransform(order(corners4), dst)
             board = cv2.warpPerspective(frame, M, (BOARD_W, BOARD_H))
             blur = cv2.GaussianBlur(board, (5, 5), 0)
             vis = board.copy()
-            cv2.line(vis, (0, LINE_Y), (BOARD_W, LINE_Y), (0, 255, 255), 2)
+            cv2.line(vis, (0, LINE_Y - 1), (BOARD_W, LINE_Y - 1), (0, 220, 255), 2)
 
             # --- 色の濃い領域 = 物体 ---
             b16 = blur.astype(np.int16)
@@ -384,26 +372,28 @@ def loop():
             with tlock:
                 dets, missing = tracker.update(dets)
             out["missing"] = missing
+            sel = follow_selected(dets)
             for d in dets:
                 c = d["_cnt"]
                 cx, cy = d["x"], d["y"]
                 col = BGR_DRAW.get(d["color"], (255, 255, 255))
-                cv2.drawContours(vis, [c], -1, col, 3 if d["registered"] else 1)   # 登録済みは太枠
-                cv2.drawContours(vis, [c], -1, (255, 255, 255) if d["crossed"] else (0, 0, 0), 1)
-                cv2.circle(vis, (cx, cy), 4, (255, 255, 255), -1)
-                label = d["id"] if d["registered"] else d["id"] + "*"   # * = 未登録（自動の名前）
-                cv2.putText(vis, f"{label}{' !' if d['crossed'] else ''}", (cx + 6, cy - 4),
-                            font, 0.55, (255, 255, 255), 2)
-                cv2.putText(vis, f"({cx},{cy})", (cx + 6, cy + 12), font, 0.4, (255, 255, 255), 1)
-                out["objects"].append({k: d[k] for k in
-                                       ("id", "color", "x", "y", "crossed", "registered", "rgb")})
-            for d in dets:
-                if d["id"] == selected_id:
-                    cv2.circle(vis, (d["x"], d["y"]), 28, (255, 255, 255), 3)
-                    cv2.circle(vis, (d["x"], d["y"]), 31, (0, 0, 0), 1)
-            if missing:
-                cv2.putText(vis, "missing: " + ", ".join(missing), (8, BOARD_H - 10),
-                            font, 0.5, (0, 0, 255), 2)
+                if d["registered"]:                      # 登録済み：色の太枠＋名前
+                    cv2.drawContours(vis, [c], -1, col, 2, cv2.LINE_AA)
+                    put_label(vis, d["id"] + (" !" if d["crossed"] else ""), (cx + 8, cy - 6), bg=col,
+                              fg=(0, 0, 0) if d["color"] in ("yellow", "orange") else (255, 255, 255))
+                else:                                    # 未登録：細い灰色の枠だけ（送信しない）
+                    cv2.drawContours(vis, [c], -1, (170, 170, 170), 1, cv2.LINE_AA)
+                    put_label(vis, "?", (cx + 8, cy - 6), fg=(220, 220, 220), scale=0.45)
+                cv2.circle(vis, (cx, cy), 3, (255, 255, 255), -1, cv2.LINE_AA)
+                if d["registered"]:
+                    out["objects"].append({k: d[k] for k in
+                                           ("id", "color", "x", "y", "crossed", "registered", "rgb")})
+                else:
+                    out["unregistered"].append({k: d[k] for k in ("color", "x", "y")})
+            if sel is not None:
+                cv2.circle(vis, (sel["x"], sel["y"]), 26, (255, 255, 255), 2, cv2.LINE_AA)
+                cv2.circle(vis, (sel["x"], sel["y"]), 29, (0, 0, 0), 1, cv2.LINE_AA)
+            out["selected"] = None if sel is None else {k: sel[k] for k in ("id", "color", "x", "y", "registered")}
 
             # --- QRで車検出 ---
             try:
@@ -420,23 +410,24 @@ def loop():
                 last_car, last_car_t = car, now
             elif last_car and now - last_car_t < CAR_HOLD:
                 car = last_car
+            out["car_found"] = bool(qr_state["found"])
+            out["car_info"] = None
             if qr_state["found"]:
-                cv2.polylines(raw, [(car["raw_pts"] / raw_scale).astype(np.int32)], True, (255, 0, 255), 2)
-                cv2.putText(vis, f"CAR: {car['kind']} OK ({car['qr_px']}px)", (8, 20), font, 0.6, (0, 255, 0), 2)
-            else:
-                cv2.putText(vis, f"CAR: NOT FOUND ({CAR_MARKER})", (8, 20), font, 0.6, (0, 0, 255), 2)
+                cv2.polylines(raw, [(car["raw_pts"] / raw_scale).astype(np.int32)], True, (255, 0, 255), 2,
+                              cv2.LINE_AA)
+                out["car_info"] = {"kind": car["kind"], "px": car["qr_px"]}
             if car:
                 out["car"] = {k: car[k] for k in ("text", "x", "y", "angle")}
-                cv2.polylines(vis, [car["pts"].astype(np.int32)], True, (255, 0, 255), 2)
-                cv2.arrowedLine(vis, (car["x"], car["y"]),
-                                (int(car["front"][0]), int(car["front"][1])), (255, 0, 255), 2)
-                cv2.putText(vis, f"car {car['angle']}deg", (car["x"] + 8, car["y"] + 18),
-                            font, 0.5, (255, 0, 255), 2)
+                cv2.polylines(vis, [car["pts"].astype(np.int32)], True, (255, 0, 255), 2, cv2.LINE_AA)
+                cv2.arrowedLine(vis, (car["x"], car["y"]), (int(car["front"][0]), int(car["front"][1])),
+                                (255, 0, 255), 2, cv2.LINE_AA, tipLength=0.3)
+                put_label(vis, f"{car['angle']:.0f} deg", (car["x"] + 10, car["y"] + 22), bg=(160, 0, 160))
         else:
             vis = np.zeros((BOARD_H, BOARD_W, 3), np.uint8)
             mask = vis[:, :, 0]
-            cv2.putText(vis, "Click 4 board corners on RAW view", (20, BOARD_H // 2),
-                        font, 0.7, (255, 255, 255), 2)
+            vis[:] = (32, 28, 26)
+            put_label(vis, f"Click 4 board corners on camera view  ({len(corners4)}/4)",
+                      (30, BOARD_H // 2), scale=0.6, bg=(32, 28, 26))
 
         with lock:
             latest_frame = frame
@@ -447,14 +438,15 @@ def loop():
             result.clear()
             result.update(out)
         if time.time() - last_send > 1 / SEND_HZ:
-            out["t"] = time.time()
+            send = {k: out[k] for k in ("objects", "missing", "car")}   # 登録した物体と車だけ送る
+            send["t"] = time.time()
             try:
-                sock.sendto(json.dumps(out).encode(), (PI_IP, PI_PORT))
+                sock.sendto(json.dumps(send).encode(), (PI_IP, PI_PORT))
             except OSError as e:
                 print("送信エラー:", e)
             last_send = time.time()
         if time.time() - last_print > 1:
-            print(out)
+            print({k: out[k] for k in ("objects", "missing", "car")})
             last_print = time.time()
 
 def find_hit(x, y):
@@ -470,26 +462,26 @@ def find_hit(x, y):
             return d
     return None
 
-def register(obj_id, color, name):
-    """選択中の物体（今の名前 obj_id）を、指定の色・名前で登録"""
-    global selected_id
+def selected_det():
+    """今選択している物体（見えていなければ None）"""
+    with lock:
+        dets = list(latest_dets)
+    return follow_selected(dets)
+
+def register(color, name):
+    """選択中の物体を、指定の色・名前で登録（登録済みなら名前・色を変更）"""
     if color not in DEFAULT_COLORS:
         return "色を選んでください"
-    with lock:
-        hit = next((d for d in latest_dets if d["id"] == obj_id), None)
+    hit = selected_det()
     if hit is None:
-        return f"{obj_id} が今見えていません。もう一度物体を選び直してください"
+        return "選択中の物体が見えていません。もう一度物体を選び直してください"
     with tlock:
         _register(hit, color, name)
-    selected_id = name
+    selected.update(id=name, x=None, y=None)
     return "ok"
 
 def _register(hit, color, name):
-    if hit["registered"]:
-        old = hit["id"]                    # 登録済みの物体の名前・色を変更
-    else:
-        old = None
-        tracker.auto.pop(hit["id"], None)  # 自動の名前は使わなくなる
+    old = hit["id"] if hit["registered"] else None     # 登録済みの物体の名前・色を変更
     objs = [o for o in cfg["objects"] if o["name"] not in (name, old)]
     for o in cfg["objects"]:
         if o not in objs:
@@ -500,116 +492,268 @@ def _register(hit, color, name):
     save()
     print(f"登録: {name} = {color}  RGB={hit['rgb']}  位置=({hit['x']},{hit['y']})")
 
-PAGE = """<!doctype html><meta charset=utf-8><title>Board Vision</title>
-<style>body{font-family:sans-serif;margin:12px} img{max-width:100%;border:1px solid #888;margin:2px}
-table{border-collapse:collapse} td,th{border:1px solid #ccc;padding:2px 8px}
-.sw{display:inline-block;width:14px;height:14px;vertical-align:middle;border:1px solid #888}
-.panel{background:#f3f3f3;padding:10px;margin:6px 0;border-radius:6px}
-.cb{color:#fff;border:3px solid transparent;border-radius:6px;padding:6px 12px;font-size:15px;cursor:pointer;margin:2px}
-.cb.on{border-color:#000;box-shadow:0 0 0 2px #fff inset}
-.db{margin:2px;padding:3px 8px;cursor:pointer;border:2px solid #999;border-radius:4px;background:#fff}
-.db.on{border-color:#000;font-weight:bold}</style>
-<h3>Board Vision</h3>
-<p>① RAW映像で盤の四隅を4回クリック（順番自由。5回目でやり直し）
-<button onclick="fetch('/reset')">四隅リセット</button>
-<button onclick="fetch('/snapshot').then(r=>r.text()).then(t=>alert(t))">カメラ画像を保存（原因調査用）</button></p>
-<img id=raw src=/stream/raw style="cursor:crosshair">
-<p>② 物体の名前付け：<b>物体を選ぶ → 色ボタンを押す → 名前を確認 → 「登録」</b>（全部の物体について繰り返す）<br>
-<button onclick="fetch('/renumber')">番号を振り直す（今の位置で左から object1, 2, 3…）</button><br>
-<small>何もしなくても左から object1, object2 … と自動で名前が付きます（映像では末尾に * ）。登録すると太枠になり名前が固定されます。選択中の物体は映像に白い丸が付きます。</small></p>
-<img id=board src=/stream/board style="cursor:crosshair"> <img src=/stream/mask width=300>
-<div class=panel>
-<div>物体を選ぶ（映像の物体をクリック、または下のボタン）：</div>
-<div id=dets></div>
-<div style="margin-top:8px">選択中: <b id=sel>なし</b></div>
-<div style="margin-top:8px">色:
-<button class=cb data-c=red style="background:#d22">red</button>
-<button class=cb data-c=orange style="background:#e80">orange</button>
-<button class=cb data-c=yellow style="background:#db0;color:#000">yellow</button>
-<button class=cb data-c=green style="background:#080">green</button>
-<button class=cb data-c=blue style="background:#04c">blue</button></div>
-<div style="margin-top:8px">名前: <input id=objname size=14 placeholder="半角英数字">
-<button id=regbtn style="font-size:16px;padding:4px 16px">登録</button>
-<span id=msg style="color:#c00"></span></div>
-<small>名前は半角英数字（映像の文字表示が日本語に対応していないため）。Enterキーでも登録できます。</small>
+PAGE = r"""<!doctype html><html lang=ja><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Board Vision</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--fg:#1d2330;--sub:#6b7385;--line:#e3e6ec;--accent:#2f6fed;
+  --ok:#1f9d55;--ng:#d64545;--warn:#c98a00;--chip:#eef1f6;--shadow:0 1px 2px rgba(0,0,0,.05),0 2px 8px rgba(0,0,0,.04)}
+@media (prefers-color-scheme:dark){:root{--bg:#14161b;--card:#1d2027;--fg:#e7e9ee;--sub:#9198a8;--line:#2d313b;
+  --accent:#5b8cff;--chip:#272b34;--shadow:none}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif}
+header{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:12px 20px;background:var(--card);
+  border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+header h1{font-size:17px;margin:0;font-weight:700;letter-spacing:.02em}
+.pills{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;background:var(--chip);
+  font-size:12.5px;color:var(--sub);white-space:nowrap}
+.pill b{color:var(--fg);font-weight:600}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--sub)}
+.dot.ok{background:var(--ok)} .dot.ng{background:var(--ng)} .dot.warn{background:var(--warn)}
+main{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(300px,1fr);gap:16px;padding:16px 20px;max-width:1500px;margin:0 auto}
+@media (max-width:900px){main{grid-template-columns:1fr;padding:12px}}
+.col{display:flex;flex-direction:column;gap:16px;min-width:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:14px 16px}
+.card h2{font-size:14px;margin:0 0 10px;display:flex;align-items:center;gap:8px}
+.card h2 .n{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--accent);
+  color:#fff;font-size:12px}
+.card h2 .r{margin-left:auto;display:flex;gap:6px}
+.hint{color:var(--sub);font-size:12.5px;margin:6px 0 0}
+.view{position:relative;border-radius:8px;overflow:hidden;background:#000;line-height:0}
+.view img{width:100%;display:block;cursor:crosshair}
+.mask{position:absolute;right:8px;bottom:8px;width:28%;border:1px solid rgba(255,255,255,.5);border-radius:6px;
+  display:none;cursor:default}
+.view.showmask .mask{display:block}
+button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:8px;
+  padding:5px 12px;cursor:pointer}
+button:hover{border-color:var(--sub)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;padding:7px 18px}
+button.danger{color:var(--ng)}
+button.small{padding:2px 8px;font-size:12.5px}
+.step{margin-top:12px}
+.step .lab{font-size:12px;color:var(--sub);margin-bottom:6px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:var(--chip);
+  border:2px solid transparent;cursor:pointer;font-size:13px}
+.chip.unreg{color:var(--sub);border-style:dashed;border-color:var(--line)}
+.chip.on{border-color:var(--accent);border-style:solid;color:var(--fg)}
+.sw{width:12px;height:12px;border-radius:50%;display:inline-block;flex:none}
+.colors{display:flex;gap:8px;flex-wrap:wrap}
+.cb{width:40px;height:40px;border-radius:50%;border:3px solid var(--card);box-shadow:0 0 0 1px var(--line);padding:0}
+.cb.on{box-shadow:0 0 0 3px var(--accent)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input[type=text]{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);
+  color:var(--fg);width:160px}
+.sel{padding:8px 10px;border-radius:8px;background:var(--chip);font-size:13px;min-height:36px}
+.msg{font-size:13px;min-height:20px;margin-top:6px}
+.msg.err{color:var(--ng)} .msg.ok{color:var(--ok)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;color:var(--sub);font-weight:500;font-size:12px}
+th,td{padding:6px 4px;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+td.mono{font-variant-numeric:tabular-nums;color:var(--sub)}
+.miss{color:var(--ng);font-size:12px}
+.empty{color:var(--sub);font-size:13px;padding:4px 0}
+input[type=range]{width:100%;accent-color:var(--accent)}
+details summary{cursor:pointer;color:var(--sub);font-size:13px}
+pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding:8px;border-radius:8px;margin:8px 0 0}
+</style>
+
+<header>
+  <h1>Board Vision</h1>
+  <div class=pills>
+    <span class=pill><span class=dot id=d_corner></span>四隅 <b id=p_corner>-</b></span>
+    <span class=pill><span class=dot id=d_car></span>車 <b id=p_car>-</b></span>
+    <span class=pill><span class=dot id=d_obj></span>登録物体 <b id=p_obj>-</b></span>
+    <span class=pill>送信先 <b>__PI__</b></span>
+  </div>
+</header>
+
+<main>
+<div class=col>
+  <section class=card>
+    <h2>盤面<span class=r>
+      <button class=small id=maskbtn>マスク表示</button></span></h2>
+    <div class=view id=boardview>
+      <img id=board src=/stream/board alt="補正後の盤面">
+      <img class=mask src=/stream/mask alt="マスク">
+    </div>
+    <p class=hint>物体をクリックすると選択できます。登録済みは色つきの枠と名前、未登録は灰色の枠と「?」で表示されます（未登録はラズパイへ送りません）。</p>
+  </section>
+  <section class=card>
+    <h2><span class=n>1</span>カメラ映像 — 盤の四隅を指定<span class=r>
+      <button class=small onclick="fetch('/reset')">四隅リセット</button>
+      <button class=small id=snapbtn>画像を保存</button></span></h2>
+    <div class=view><img id=raw src=/stream/raw alt="カメラ映像"></div>
+    <p class=hint>盤の四隅を4回クリック（順番は自由。5回目でやり直し）。</p>
+  </section>
 </div>
-<p>登録済みの物体 <button onclick="if(confirm('全部消しますか？'))fetch('/clear').then(load)">全部消す</button></p>
-<table id=tbl></table>
-<p>彩度しきい値 <input type=range id=cm min=10 max=200 oninput="setcm()"> <span id=cmv></span>
-（白線や影まで拾うなら上げる／物体が欠けるなら下げる）</p>
-<pre id=out></pre>
+
+<div class=col>
+  <section class=card>
+    <h2><span class=n>2</span>物体を登録</h2>
+    <div class=step>
+      <div class=lab>① 物体を選ぶ（盤面の映像をクリックしても選べます）</div>
+      <div class=chips id=dets></div>
+    </div>
+    <div class=step>
+      <div class=lab>選択中</div>
+      <div class=sel id=sel>なし</div>
+    </div>
+    <div class=step>
+      <div class=lab>② 色</div>
+      <div class=colors>
+        <button class=cb data-c=red style="background:#d63a3a" title=red></button>
+        <button class=cb data-c=orange style="background:#f08a1c" title=orange></button>
+        <button class=cb data-c=yellow style="background:#f2cc1d" title=yellow></button>
+        <button class=cb data-c=green style="background:#1c9a6c" title=green></button>
+        <button class=cb data-c=blue style="background:#2a62d4" title=blue></button>
+      </div>
+    </div>
+    <div class=step>
+      <div class=lab>③ 名前（半角英数字）</div>
+      <div class=row>
+        <input type=text id=objname placeholder="例: green1" autocomplete=off>
+        <button class=primary id=regbtn>登録</button>
+      </div>
+      <div class=msg id=msg></div>
+    </div>
+  </section>
+
+  <section class=card>
+    <h2>登録済み<span class=r><button class="small danger" id=clearbtn>全部消す</button></span></h2>
+    <div id=tbl></div>
+  </section>
+
+  <section class=card>
+    <h2>設定</h2>
+    <div class=row style="justify-content:space-between"><span>彩度しきい値</span><b id=cmv></b></div>
+    <input type=range id=cm min=10 max=200>
+    <p class=hint>白線や影まで拾うなら上げる／物体が欠けるなら下げる</p>
+    <details style="margin-top:10px"><summary>送信データ（確認用）</summary><pre id=out></pre></details>
+  </section>
+</div>
+</main>
+
 <script>
 const $ = id => document.getElementById(id);
-let selId = null;       // 選択中の物体の今の名前
-let selColor = null;    // 選んだ色
-const COLORS = {red:'#d22', orange:'#e80', yellow:'#db0', green:'#080', blue:'#04c'};
+const COLORS = {red:'#d63a3a', orange:'#f08a1c', yellow:'#f2cc1d', green:'#1c9a6c', blue:'#2a62d4'};
+let sel = null;          // 選択中 {id, color, x, y, registered}
+let selColor = null;
+let lastJ = null, regObjs = [];
+
 function pos(img, e) {
   const b = img.getBoundingClientRect();
-  return [(e.clientX - b.left) * img.naturalWidth / b.width,
-          (e.clientY - b.top) * img.naturalHeight / b.height];
+  return [(e.clientX - b.left) * img.naturalWidth / b.width, (e.clientY - b.top) * img.naturalHeight / b.height];
 }
+function msg(t, cls) { $('msg').textContent = t || ''; $('msg').className = 'msg ' + (cls || ''); }
 function setColor(c) {
   selColor = c;
   document.querySelectorAll('.cb').forEach(b => b.classList.toggle('on', b.dataset.c == c));
 }
-let lastObjs = [], regNames = [];
 function showSel(d) {
-  if (d.error) { $('msg').textContent = d.error; return; }
-  selId = d.id;
-  $('sel').textContent = `${d.id}${d.registered ? '（登録済み）' : '（未登録）'}  位置(${d.x},${d.y})`;
-  $('objname').value = d.id;
+  if (d.error) { msg(d.error, 'err'); return; }
+  sel = d;
+  $('objname').value = d.registered ? d.id : '';
   setColor(d.color);
-  $('msg').textContent = '';
-  drawDets();
+  msg('');
+  renderSel(); renderDets();
+  if (!d.registered) $('objname').focus();
 }
+function renderSel() {
+  if (!sel) { $('sel').textContent = 'なし'; return; }
+  const sw = `<span class=sw style="background:${COLORS[sel.color]}"></span>`;
+  $('sel').innerHTML = sel.registered
+    ? `${sw} <b>${sel.id}</b>（登録済み・名前や色を変更できます）`
+    : `${sw} 未登録の物体（${sel.color}）　位置 (${sel.x}, ${sel.y})`;
+}
+function selectAt(x, y) { fetch(`/select?x=${x}&y=${y}`).then(r => r.json()).then(showSel); }
+function selectId(id) { fetch(`/select?id=${encodeURIComponent(id)}`).then(r => r.json()).then(showSel); }
+
 document.querySelectorAll('.cb').forEach(b => b.onclick = () => setColor(b.dataset.c));
 $('raw').onclick = e => { const [x, y] = pos($('raw'), e); fetch(`/click?x=${x}&y=${y}`); };
-$('board').onclick = e => {
-  const [x, y] = pos($('board'), e);
-  fetch(`/select?x=${x}&y=${y}`).then(r => r.json()).then(showSel);
+$('board').onclick = e => { const [x, y] = pos($('board'), e); selectAt(x, y); };
+$('maskbtn').onclick = () => {
+  const v = $('boardview').classList.toggle('showmask');
+  $('maskbtn').textContent = v ? 'マスクを隠す' : 'マスク表示';
 };
-function pick(id) { fetch(`/select?id=${encodeURIComponent(id)}`).then(r => r.json()).then(showSel); }
+$('snapbtn').onclick = () => fetch('/snapshot').then(r => r.text()).then(t => alert(t));
+$('clearbtn').onclick = () => { if (confirm('登録した物体を全部消しますか？')) fetch('/clear').then(() => { sel = null; renderSel(); load(); }); };
 $('regbtn').onclick = doRegister;
 $('objname').onkeydown = e => { if (e.key == 'Enter') doRegister(); };
+
 function doRegister() {
-  if (!selId) { $('msg').textContent = '先に物体を選んでください'; return; }
-  if (!selColor) { $('msg').textContent = '色ボタンを押してください'; return; }
+  if (!sel) return msg('先に物体を選んでください', 'err');
+  if (!selColor) return msg('色を選んでください', 'err');
   const n = $('objname').value.trim();
-  if (!/^[A-Za-z0-9_-]+$/.test(n)) { $('msg').textContent = '名前は半角英数字で入力してください'; return; }
-  fetch(`/register?id=${encodeURIComponent(selId)}&color=${selColor}&name=${encodeURIComponent(n)}`)
-    .then(r => r.text()).then(t => {
-      if (t == 'ok') {
-        $('msg').textContent = '';
-        $('sel').textContent = `${n}（${selColor}）を登録しました。次の物体を選んでください`;
-        selId = n;
-      } else $('msg').textContent = t;
-      load();
-    });
-}
-function drawDets() {     // 今見えている物体のボタン一覧
-  $('dets').innerHTML = lastObjs.map(o =>
-    `<button class="db${o.id == selId ? ' on' : ''}" onclick="pick('${o.id}')">
-      <span class=sw style="background:${COLORS[o.color]}"></span> ${o.id}${o.registered ? '' : '*'}</button>`).join('')
-    || '（物体が見えていません。①で四隅を指定してください）';
-}
-function load() {
-  fetch('/cfg').then(r => r.json()).then(c => {
-    regNames = c.objects.map(o => o.name);
-    $('tbl').innerHTML = '<tr><th>名前</th><th>色</th><th>実測RGB</th><th>登録位置</th><th></th></tr>' +
-      c.objects.map(o => `<tr><td>${o.name}</td><td>${o.color}</td>
-        <td><span class=sw style="background:rgb(${o.rgb})"></span> ${o.rgb}</td>
-        <td>(${o.x},${o.y})</td>
-        <td><button onclick="fetch('/delete?name=${o.name}').then(load)">削除</button></td></tr>`).join('');
-    $('cm').value = c.chroma_min; $('cmv').textContent = c.chroma_min;
+  if (!/^[A-Za-z0-9_-]+$/.test(n)) return msg('名前は半角英数字で入力してください', 'err');
+  fetch(`/register?color=${selColor}&name=${encodeURIComponent(n)}`).then(r => r.text()).then(t => {
+    if (t == 'ok') {
+      msg(`${n}（${selColor}）を登録しました。次の物体を選んでください`, 'ok');
+      sel = {...sel, id: n, color: selColor, registered: true};
+      renderSel();
+    } else msg(t, 'err');
+    load();
   });
 }
-function setcm() { $('cmv').textContent = $('cm').value; fetch('/chroma?v=' + $('cm').value); }
-load();
-setInterval(() => fetch('/result').then(r => r.json()).then(j => {
-  $('out').textContent = JSON.stringify(j, null, 1);
-  const key = j.objects.map(o => o.id + o.color + o.registered).join();
-  if (key != drawDets.key) { lastObjs = j.objects; drawDets.key = key; drawDets(); }
-}), 500);
+
+function renderDets() {
+  if (!lastJ) return;
+  if (lastJ.corners < 4) { $('dets').innerHTML = '<span class=empty>先に ① で盤の四隅を指定してください</span>'; return; }
+  const isSel = o => sel && (o.registered ? sel.registered && sel.id == o.id
+                                          : !sel.registered && lastJ.selected && !lastJ.selected.registered
+                                            && lastJ.selected.x == o.x && lastJ.selected.y == o.y);
+  const reg = lastJ.objects.map(o =>
+    `<span class="chip${isSel(o) ? ' on' : ''}" onclick="selectId('${o.id}')">
+      <span class=sw style="background:${COLORS[o.color]}"></span>${o.id}</span>`);
+  const un = lastJ.unregistered.map(o =>
+    `<span class="chip unreg${isSel({...o, registered:false}) ? ' on' : ''}" onclick="selectAt(${o.x},${o.y})">
+      <span class=sw style="background:${COLORS[o.color]}"></span>未登録</span>`);
+  $('dets').innerHTML = reg.concat(un).join('') || '<span class=empty>物体が見えていません</span>';
+}
+
+function renderTable() {
+  if (!regObjs.length) { $('tbl').innerHTML = '<div class=empty>まだありません。上で物体を登録してください</div>'; return; }
+  const miss = new Set(lastJ ? lastJ.missing : []);
+  $('tbl').innerHTML = '<table><tr><th>名前</th><th>色</th><th>実測色</th><th>位置</th><th></th></tr>' +
+    regObjs.map(o => `<tr><td><b>${o.name}</b>${miss.has(o.name) ? ' <span class=miss>見えない</span>' : ''}</td>
+      <td><span class=sw style="background:${COLORS[o.color]}"></span> ${o.color}</td>
+      <td><span class=sw style="background:rgb(${o.rgb})"></span></td>
+      <td class=mono>(${o.x}, ${o.y})</td>
+      <td style="text-align:right"><button class="small danger" onclick="del('${o.name}')">削除</button></td></tr>`).join('') +
+    '</table>';
+}
+function del(name) { fetch('/delete?name=' + encodeURIComponent(name)).then(() => {
+  if (sel && sel.id == name) { sel = null; renderSel(); } load(); }); }
+
+function load() {
+  fetch('/cfg').then(r => r.json()).then(c => {
+    regObjs = c.objects; renderTable();
+    if (document.activeElement != $('cm')) { $('cm').value = c.chroma_min; $('cmv').textContent = c.chroma_min; }
+  });
+}
+$('cm').oninput = () => { $('cmv').textContent = $('cm').value; fetch('/chroma?v=' + $('cm').value); };
+
+function pill(dot, txt, cls, t) { $(dot).className = 'dot ' + cls; $(txt).textContent = t; }
+function poll() {
+  fetch('/result').then(r => r.json()).then(j => {
+    lastJ = j;
+    $('out').textContent = JSON.stringify({objects: j.objects, missing: j.missing, car: j.car}, null, 1);
+    pill('d_corner', 'p_corner', j.corners == 4 ? 'ok' : 'warn', `${j.corners}/4`);
+    if (j.corners < 4) pill('d_car', 'p_car', '', '-');
+    else if (j.car_found && j.car) pill('d_car', 'p_car', 'ok', `${j.car_info ? j.car_info.kind : ''} ${Math.round(j.car.angle)}°`);
+    else if (j.car) pill('d_car', 'p_car', 'warn', '保持中');
+    else pill('d_car', 'p_car', 'ng', '見えない');
+    const n = j.objects.length, m = (j.missing || []).length;
+    pill('d_obj', 'p_obj', n + m == 0 ? '' : m ? 'warn' : 'ok', m ? `${n}（見えない ${m}）` : `${n}`);
+    // 選択中の未登録物体の位置を更新
+    if (sel && !sel.registered && j.selected && !j.selected.registered) { sel.x = j.selected.x; sel.y = j.selected.y; renderSel(); }
+    const key = JSON.stringify([j.corners, j.objects.map(o => o.id + o.color), j.unregistered.map(o => o.color + Math.round(o.x / 20)), j.selected && [j.selected.x, j.selected.y], j.missing]);
+    if (key != poll.key) { poll.key = key; renderDets(); renderTable(); }
+  }).catch(() => {}).finally(() => setTimeout(poll, 500));
+}
+load(); poll();
 </script>"""
 
 class Handler(BaseHTTPRequestHandler):
@@ -627,7 +771,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         if u.path == "/":
-            return self.reply(PAGE.encode(), "text/html; charset=utf-8")
+            page = PAGE.replace("__PI__", f"{PI_IP}:{PI_PORT}")
+            return self.reply(page.encode(), "text/html; charset=utf-8")
         if u.path.startswith("/stream/"):
             key = u.path.split("/")[-1]
             self.send_response(200)
@@ -670,33 +815,38 @@ class Handler(BaseHTTPRequestHandler):
             cfg["corners"] = []
             save()
         elif u.path == "/select":
-            global selected_id
-            if "id" in q:                                   # 一覧のボタンから選択
+            if "id" in q:                                   # 一覧のボタンから選択（登録済み）
                 with lock:
                     d = next((d for d in latest_dets if d["id"] == q["id"][0]), None)
-            else:                                           # 映像のクリックで選択
+            else:                                           # 映像のクリック／未登録のボタンで選択
                 d = find_hit(float(q["x"][0]), float(q["y"][0]))
             if d is None:
                 body = {"error": "物体が見つかりません。物体の上をクリックしてください"}
             else:
-                selected_id = d["id"]
+                if d["registered"]:
+                    selected.update(id=d["id"], x=None, y=None)
+                else:
+                    selected.update(id=None, x=d["x"], y=d["y"])
                 body = {k: d[k] for k in ("id", "color", "x", "y", "registered")}
             return self.reply(json.dumps(body).encode(), "application/json")
+        elif u.path == "/unselect":
+            selected.update(id=None, x=None, y=None)
         elif u.path == "/register":
-            msg = register(q["id"][0], q["color"][0], q["name"][0])
+            msg = register(q["color"][0], q["name"][0])
             return self.reply(msg.encode())
-        elif u.path == "/renumber":
-            tracker.renumber_req = True
         elif u.path == "/delete":
             name = q["name"][0]
             with tlock:
                 cfg["objects"] = [o for o in cfg["objects"] if o["name"] != name]
                 tracker.forget(name)
+            if selected["id"] == name:
+                selected.update(id=None, x=None, y=None)
             save()
         elif u.path == "/clear":
             with tlock:
                 cfg["objects"] = []
                 tracker.forget()
+            selected.update(id=None, x=None, y=None)
             save()
         elif u.path == "/chroma":
             cfg["chroma_min"] = int(q["v"][0])
