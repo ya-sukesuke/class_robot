@@ -77,7 +77,7 @@ STANDBY_DEPTH = 90                       # ラインから自陣側へこの距�
 STANDBY_TOL = 30                         # 待機位置からこの距離[px]以内なら「着いた」
 
 # --- カメラで走る（レーンの手前まで移動するとき）---
-FWD_SPEED = 40          # 前進の基本速度[%]
+FWD_SPEED = 55          # 前進の基本速度[%]
 TURN_SPEED = 35         # その場旋回の速度[%]
 KP = 0.5                # 向きのずれ[度] → 左右の速度差[%]（大きいとフラフラする）
 HEAD_DEADBAND = 4       # 向きのずれがこれ以下[度]なら補正しない（カメラの揺れで蛇行しないように）
@@ -144,23 +144,28 @@ HOME_LINE_Y = 143       # 自陣の「中央の白線」（ループの下側の
                         # 動画からの推定値（BOARD_H=300 のとき）→ 盤面画像で確かめる。BOARD_H を変えたらこれも変える
 HOME_TOL = 4            # 白線よりこれ以上[px]後ろにいたら、前進して白線に戻る（大きいとセンサが白線に乗らない）
 LINE_LOOP = True        # True: 2〜4 を競技終了までくり返す / False: 1回やったらカメラだけの制御へ
-START_SPEED = 40        # 正面の物体へ進む速度[%]
+START_SPEED = 55        # 正面の物体へ進む速度[%]
 FRONT_CONE_DEG = 25     # 車の正面からこの角度[度]以内にある物体を「正面の物体」とする
 START_FIND_TIME = 5.0   # 最初の物体をこの秒数探しても見つからなければ、つかむのを飛ばす
 START_GO_TIME = 8.0     # 最初の物体（またはレーンの付け根）へ進むのにこの秒数かかったら諦める
 BACK_LINE_TIME = 5.0    # 中央の白線まで後退する最大時間[秒]
-LINE_SPEED = 35         # 中央の白線に沿って横へ動く速度[%]
+LINE_SPEED = 55         # 中央の白線に沿って横へ動く速度[%]
 X_TOL = 10              # レーンの x とのずれがこれ以下[px]なら「x が合った」
-X_SLOW_DIST = 40        # レーンまでこの距離[px]以内になったら MIN_SPEED に落とす（行き過ぎ防止）
+X_SLOW_DIST = 60        # レーンまでこの距離[px]以内になったら MIN_SPEED に落とす（行き過ぎ防止。速度を上げたら大きくする）
 ALIGN_TIME = 6.0        # x 合わせ・y 合わせのそれぞれ、この秒数で諦める
 TURN_TIMEOUT = 4.0      # その場旋回でこの秒数たっても向けなければ諦める
+JUNCTION_TOL = 3        # 分かれ目（白線→レーン）で曲がるときは、この角度[度]以内まで向きを合わせる
+JUNCTION_CHECKS = 4     # 分かれ目で「止まる→カメラが落ち着くのを待つ→確認」をくり返す最大回数
+JUNCTION_LINE_TRIES = 8 # 向いた後、ラインセンサの真ん中2つがレーンに乗るまで少しずつ回す最大回数（0 で使わない）
 
 # --- ラインセンサ ---
 LINE_PINS = [17, 27, 22, 4]   # GPIO番号を「左から順」に（sensor モードで確認する）
 WHITE_VALUE = 0         # 白線の上でセンサが出す値（sensor モードで白線の上が □ なら 1 にする）
 LINE_WEIGHTS = [-3, -1, 1, 3]  # 各センサの位置（左が −、右が +）
-LINE_KP = 6             # 線のずれ → 左右の速度差[%]（フラフラするなら下げる、曲がり切れないなら上げる）
-LINE_APPROACH_SPEED = 32    # ブロックへライントレースで近づく速度[%]
+LINE_KP = 10            # 線のずれ → 左右の速度差[%]（強めにして「蛇行しながら線に戻る」。曲がり切れないなら上げる）
+LINE_KP_REF = 35        # LINE_KP はこの速度のときの値。速度を上げたら同じ割合で左右差も大きくする
+LINE_CAM_KP = 0.3       # ライントレース中もカメラの向き[度]で少し補正する（蛇行しても平均して真っすぐ進むように。0 で使わない）
+LINE_APPROACH_SPEED = 50    # ブロックへライントレースで近づく速度[%]
 LINE_LOST_TIME = 0.3    # 線を見失ってもこの秒数は直前の曲がり方を続ける。過ぎたらカメラの向きで直進
 CROSS_COUNT = 3         # 白のセンサがこの個数以上なら「横線（交差点）」→ 真っすぐ進む
 MIN_SPEED = 25          # これより遅いとTTモーターが回らない[%]
@@ -314,8 +319,13 @@ class LineFollower:
             drive_lr(speed + diff, speed - diff)
             self.status = f"ラインなし→カメラで直進 ずれ{cam_err:+.0f}°"
             return self.status
+        # 蛇行してよいので強めに線へ戻す（速いほど左右差も大きく）。
+        # カメラの向きも少し足して、蛇行しても平均すると真っすぐ進むようにする
         # 内側の車輪は「止まる」まで。逆回転はさせない（その場旋回するとフラフラするため）
-        diff = clamp(LINE_KP * pos, speed)
+        diff = LINE_KP * pos * speed / LINE_KP_REF
+        if cam_err is not None and abs(cam_err) >= HEAD_DEADBAND:
+            diff += LINE_CAM_KP * cam_err
+        diff = clamp(diff, speed)
         drive_lr(speed + diff, speed - diff)
         self.status = st
         return st
@@ -711,8 +721,10 @@ def reach_and_pull(target, car, obj, e, line):
     return None
 
 
-def turn_to(ang):
-    """その場で角度 ang[度]（右=0, 下=+90, 上=-90, 左=180）を向く。向けたら True"""
+def turn_to(ang, tol=FACE_TOL, checks=1):
+    """その場で角度 ang[度]（右=0, 下=+90, 上=-90, 左=180）を向く。向けたら True
+    checks > 1 なら、向いた後に止まってカメラが落ち着くのを待ち、まだずれていれば回し直す
+    （回っている最中のカメラは遅れるので、止まってから確かめる）"""
     t0 = time.time()
     while time.time() - t0 < TURN_TIMEOUT and not time_up():
         car, _ = sense()
@@ -720,14 +732,35 @@ def turn_to(ang):
             stop()
         else:
             e = wrap180(ang - car["angle"]) * TURN_SIGN
-            if abs(e) <= FACE_TOL:
+            if abs(e) <= tol:
                 stop()
-                return True
+                checks -= 1
+                if checks <= 0:
+                    return True
+                time.sleep(FINE_SETTLE)
+                continue
             turn_step(e)
         time.sleep(LOOP_DT)
     stop()
     print(f"  {ang}° を向けなかった")
     return False
+
+
+def center_on_line():
+    """分かれ目で曲がった後、ラインセンサの真ん中2つがレーンに乗るまで少しずつ回す
+    （カメラの角度は数度ずれることがあるので、最後はセンサで「レーンの真正面」に合わせる）"""
+    for _ in range(JUNCTION_LINE_TRIES):
+        w = line_read()
+        n = sum(w)
+        if n == 0 or n >= CROSS_COUNT:      # 線が見えない／横線の上 → センサでは合わせられない
+            return
+        if w[1] and w[2]:
+            return                          # 真ん中に乗った
+        pos = sum(k * v for k, v in zip(LINE_WEIGHTS, w)) / n
+        spin(pos)                           # 線が右(+)なら右へ回る
+        time.sleep(SPIN_PULSE)
+        stop()
+        time.sleep(0.1)
 
 
 def track(target, t_lost, hold=None):
@@ -896,7 +929,7 @@ def align_x(target):
     ang = 0 if lane > car["x"] else 180             # 右へ行くなら 0°、左なら 180°
     sgn = 1 if ang == 0 else -1
     print(f"x 合わせ: x={car['x']:.0f} → レーン x={lane:.0f}")
-    if not turn_to(ang):
+    if not turn_to(ang, JUNCTION_TOL, JUNCTION_CHECKS):
         return False
     lf.reset()
     t0 = t_lost = time.time()
@@ -935,8 +968,10 @@ def align_y(target):
     """4. ラインの方を向き、レーンをライントレース＋カメラで car_pos_obj まで進む
     → つかむ → 引く → はなす → 中央の白線まで後退"""
     print("y 合わせ: レーンを car_pos_obj まで進む")
-    if not turn_to(FACE_LINE_ANGLE):
+    # 分かれ目：しっかり前（レーンの方向）を向いてから進む
+    if not turn_to(FACE_LINE_ANGLE, JUNCTION_TOL, JUNCTION_CHECKS):
         return False
+    center_on_line()
     lf.reset()
     t0 = t_lost = time.time()
     last_obj, last = None, 0
