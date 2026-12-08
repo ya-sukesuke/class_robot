@@ -129,10 +129,12 @@ RETURN_SPEED = 90       # はなした後、白線まで戻る後退の速度[%]
 PULL_TIME = 6.0         # 白線に着かなくても、この秒数で引くのをやめる
 STALL_TIME = 0.8        # 引いている途中、この秒数ほとんど動かなければ「止まった → OK」として、はなす
 STALL_PX = 3            # この距離[px]以下しか動いていなければ「止まっている」とみなす
-BACK_OFF_CM = 8         # はなした後、旋回しても爪で物体を払わないようにこの距離[cm]下がる
+BACK_OFF_CM = 0         # はなした後、さらにこの距離[cm]下がる（0 = 下がらない。はなすと腕が直立するので払わない）
+                        # 旋回で爪が物体を払ってしまうなら 3〜8 くらいにする
 BACK_OFF_DIST = BACK_OFF_CM * PX_PER_CM
 BACK_OFF_TIME = 1.5     # 下がるのにこの秒数かかったらやめる
 BACK_OFF_BLIND = 0.6    # はなした時に車が見えなければ、この秒数だけ下がる
+PULL_BEHIND_CM = 5      # つかんだ時点で車がもう白線より後ろなら、この距離[cm]だけ引く（白線まで戻れないため）
 BLIND_BACK_TIME = 1.0   # 後退中、カメラで車がこの秒数見えなければ止まる（見えないまま下がり続けない）
 KP_BACK = 0.6           # 後退中、向きのずれ[度] → 左右の速度差[%]（後退はこれが主役）
 LINE_BACK_KP = 2        # 後退中のラインセンサの補正（0 にすると使わない。大きくすると不安定になる）
@@ -605,6 +607,8 @@ def back_straight(duration, stop_fn=None, hold_angle=None, on_lane=True, speed=P
 def back_off(hold_angle=None, on_lane=True):
     """はなした後、BACK_OFF_DIST だけ真っすぐ下がる
     （物体が爪のすぐ前にあるので、このまま旋回すると開いた爪で払いのけてしまうため）"""
+    if BACK_OFF_DIST <= 0:
+        return
     c0, _ = sense()
     if c0 is None:
         back_straight(BACK_OFF_BLIND, hold_angle=hold_angle, on_lane=on_lane)
@@ -650,15 +654,21 @@ def pull_and_release(target, on_lane=True):
     st = {"x": None, "y": None, "t": time.time()}
     c0, _ = sense()
     hold = c0["angle"] if (c0 is not None and not on_lane) else None
-    # つかんだ時点で白線より後ろなら、白線では止めない（止まるか時間切れまで引く）
+    # つかんだ時点で白線より後ろなら、PULL_BEHIND_CM だけ引く（下がりすぎない）
     use_line = c0 is None or not at_home_line(c0)
+    pull_close = Closing()
 
     def pulled_enough(c, objs):
         if c is None:
             return use_line and lf.cross    # カメラが無いときはラインセンサの横線で止める
         now = time.time()
-        if use_line and at_home_line(c):
-            print("  白線まで引いた")
+        if use_line:
+            rest = (c["y"] - HOME_LINE_Y) * OPP     # 手前の白線までの残り[px]
+            if rest <= pull_close.lead(rest):       # 速く下がるので、カメラの遅れの分だけ早めに止める
+                print("  手前の白線まで引いた")
+                return True
+        elif math.hypot(c["x"] - c0["x"], c["y"] - c0["y"]) >= PULL_BEHIND_CM * PX_PER_CM:
+            print(f"  {PULL_BEHIND_CM}cm 引いた")
             return True
         if st["x"] is None or math.hypot(c["x"] - st["x"], c["y"] - st["y"]) > STALL_PX:
             st.update(x=c["x"], y=c["y"], t=now)        # 動いている
