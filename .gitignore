@@ -7,3 +7,8 @@ __pycache__/
 
 # Mac
 .DS_Store
+
+# speaker.py が変換した音（元のファイルから作り直せる）
+sounds/.cache/
+# speaker.py の音の元ファイル（変換前。鳴らすのは sounds 直下のファイル）
+sounds/originals/
