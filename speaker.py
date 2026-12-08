@@ -27,9 +27,11 @@ speaker.py - Robot HAT のスピーカーで音を鳴らす（ラズパイで実
     python3 speaker.py prepare         変換が必要な音（m4a など）を先に全部変換しておく
     python3 speaker.py ... -v 50       音量を指定して鳴らす
 
-  ※ 音が出ないとき
-    - Robot HAT の音声の設定がまだなら、robot-hat のフォルダで  sudo bash i2samp.sh  を一度実行して再起動
-    - sudo を付けて動かすと鳴る場合がある（sudo python3 speaker.py test）
+  ※ 音が出ないとき（公式: https://docs.sunfounder.com/projects/robot-hat-v4/ja/latest/install_i2s_for_speaker.html）
+    - スピーカーの設定（最初に1回必要）:  sudo robot_hat speaker setup  → 再起動
+        （robot_hat コマンドが無い古い版は  cd ~/robot-hat && sudo bash i2samp.sh  → 再起動。鳴らなければ数回やる）
+    - 公式のテスト音:  robot_hat speaker test     原因の診断:  robot_hat doctor  （直す: robot_hat doctor --fix）
+    - sudo を付けて動かす（公式も推奨）:  sudo python3 speaker.py test
 """
 import math
 import os
