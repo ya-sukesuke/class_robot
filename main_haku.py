@@ -86,6 +86,7 @@ HEAD_DEADBAND = 4       # 向きのずれがこれ以下[度]なら補正しな�
 TURN_IN_PLACE_DEG = 30  # 向きのずれがこれより大きければ、その場で旋回してから進む
 SPIN_SLOW_DEG = 10      # ずれがこれ以下[度]なら、旋回を「少し回して止まる」をくり返す（行き過ぎ防止。大きいと遅い）
 SPIN_PULSE = 0.06       # 少しずつ回すときの1回の回転時間[秒]
+SPIN_FINE_SPEED = 40    # 少しずつ回すときの速度[%]（TURN_SPEED のままだと行ったり来たりして向けない）
 FACE_TOL = 10           # ラインの方を向いたとみなす向きのずれ[度]（走りながらライン／カメラで直すので厳しくしない）
 TURN_SIGN = 1           # 目標と逆向きに曲がっていく場合は -1 にする
 
@@ -216,19 +217,21 @@ def stop():
         base.stop()
 
 
-def spin(err):
+def spin(err, speed=TURN_SPEED):
     """その場旋回（err + なら右へ）"""
-    t = TURN_SPEED if err > 0 else -TURN_SPEED
+    t = speed if err > 0 else -speed
     drive_lr(t, -t)
 
 
 def turn_step(err):
     """向きを合わせる1回分。ずれが小さいときは「少し回して止める」
     （カメラの遅れで回りすぎるのを防ぐ。止まっている間に次の位置が届く）"""
-    spin(err)
     if abs(err) <= SPIN_SLOW_DEG:
+        spin(err, SPIN_FINE_SPEED)          # 小さいずれは遅く少しだけ回す（行き過ぎない）
         time.sleep(SPIN_PULSE)
         stop()
+    else:
+        spin(err)
 
 
 def servo_to(a):
@@ -613,6 +616,8 @@ def fine_adjust(target, last_obj=None, line=True):
         if rest > 0 and not safe_ahead(car):
             return
         s = MIN_SPEED if rest > 0 else -MIN_SPEED
+        if s < 0:
+            print(f"  [後退] つかむ位置を {-rest:.0f}px 行き過ぎたので少し下がる")
         drive_lr(s, s)
         time.sleep(FINE_PULSE)
         stop()
@@ -624,7 +629,7 @@ def pull_and_release(target, on_lane=True):
     on_lane=False: カメラで斜めに近づいた → つかんだ時の向きのまま下がる（引きながら曲がらないように）"""
     print(f"{target} をつかむ")
     gripper(True)
-    print("中央の白線まで引く（真っすぐ後退）")
+    print("[後退] つかんだので中央の白線まで引く")
     st = {"x": None, "y": None, "t": time.time()}
     c0, _ = sense()
     hold = c0["angle"] if (c0 is not None and not on_lane) else None
@@ -658,9 +663,14 @@ def at_home_line(c):
     return (c["y"] - HOME_LINE_Y) * OPP <= 0
 
 
-def back_to_line(fix_overshoot=True):
+def back_to_line(fix_overshoot=True, why=""):
     """中央の白線まで真っすぐ後退する（fix_overshoot=True なら、下がりすぎていたら前進して戻る）"""
-    print("中央の白線まで後退")
+    c, _ = sense()
+    if c is not None and at_home_line(c):       # もう白線か白線より後ろ → 下がらない
+        if fix_overshoot:
+            forward_to_line()
+        return
+    print(f"[後退] 中央の白線まで下がる（{why or '理由なし'}）")
 
     back_close = Closing()
 
@@ -743,7 +753,7 @@ def reach_and_pull(target, car, obj, e, line):
         fine_adjust(target, obj, line)
         pull_and_release(target, on_lane=line)
         # 途中で止まったときだけ白線まで下がる（はなした物体を押さないよう前進はしない）
-        back_to_line(fix_overshoot=False)
+        back_to_line(fix_overshoot=False, why="はなした後、白線まで戻る")
         return "done"
     if not safe_ahead(car):
         print("  前方がラインに近く届かない")
@@ -810,7 +820,7 @@ def center_on_line():
         if w[1] and w[2]:
             return                          # 真ん中に乗った
         pos = sum(k * v for k, v in zip(LINE_WEIGHTS, w)) / n
-        spin(pos)                           # 線が右(+)なら右へ回る
+        spin(pos, SPIN_FINE_SPEED)          # 線が右(+)なら右へ回る
         time.sleep(SPIN_PULSE)
         stop()
         time.sleep(0.03)
@@ -899,17 +909,17 @@ def grab_front():
         time.sleep(LOOP_DT)
     if target is None:
         print("最初の物体が見つからない → 中央の白線へ")
-        back_to_line()
+        back_to_line(why="最初の物体が見つからない")
         return
 
     if START_USE_LINE:
         # ルール: 先に x を合わせてから y を合わせる（斜めには進まない）
         #   白線の上に乗る → 白線に沿って x を合わせる → 曲がってレーンを y 方向に進む
-        print(f"{target}: 白線に乗る → x 合わせ → y 合わせ")
+        #   白線より前にいるときは下がらない（下がると遅い）。今の y のまま横へ動いて x を合わせる
+        #   （白線が無い所ではカメラの向きでまっすぐ横へ進む）
+        print(f"{target}: x 合わせ → y 合わせ")
         car, _ = sense()
-        if car is not None and not behind_line(car) and not at_home_line(car):
-            back_to_line()              # 白線より前にいる → 白線まで下がる
-        elif car is not None and behind_line(car):
+        if car is not None and behind_line(car):
             turn_to(FACE_LINE_ANGLE)    # 白線より後ろ → ラインの方を向いて白線まで進む
             forward_to_line()
         if align_x(target) and align_y(target):
@@ -942,7 +952,7 @@ def grab_front():
             break
         time.sleep(LOOP_DT)
     stop()
-    back_to_line()
+    back_to_line(why="最初の物体を取れなかった")
 
 
 def wait_pulled():
@@ -1073,7 +1083,7 @@ def line_start():
             return
         if not (align_x(target) and align_y(target)):
             watch.set_cool(target, time.time() + COOLDOWN)     # 失敗したらしばらく狙わない
-            back_to_line()
+            back_to_line(why=f"{target} の x/y 合わせに失敗した")
         if not LINE_LOOP:
             return
 
