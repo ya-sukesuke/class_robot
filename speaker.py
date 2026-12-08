@@ -84,14 +84,35 @@ def _init():
         return
     _ready = True
     _enable_speaker()
+    os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
     try:
-        os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
         import pygame
-        pygame.mixer.init()
-        _pg = pygame
     except Exception as e:
-        print(f"[speaker] pygame が使えないので aplay / mpg123 で鳴らします（{e}）")
+        print(f"[speaker] pygame が無いので aplay / mpg123 で鳴らします（{e}）")
         _pg = None
+        return
+    # Robot HAT のスピーカー（I2S）はステレオ・16bit で開かないと
+    # 「Couldn't open audio device: Unknown error 524」になることがあるので、形式を指定する。
+    # それでも開けなければ、音の出口（SDL のドライバ）を変えて試す
+    errors = []
+    for drv in (None, "pulseaudio", "pipewire", "alsa"):
+        if drv is not None:
+            os.environ["SDL_AUDIODRIVER"] = drv
+        try:
+            pygame.mixer.quit()
+            pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=2048)
+            _pg = pygame
+            if drv is not None:
+                print(f"[speaker] 音の出口: {drv}")
+            return
+        except Exception as e:
+            errors.append(f"{drv or '標準'}: {e}")
+    os.environ.pop("SDL_AUDIODRIVER", None)
+    print("[speaker] pygame でスピーカーを開けないので aplay / mpg123 で鳴らします")
+    for e in errors:
+        print("   ", e)
+    print("    → sudo robot_hat speaker setup を実行して再起動、または robot_hat doctor で原因を調べる")
+    _pg = None
 
 
 AUDIO_EXT = (".wav", ".mp3", ".ogg", ".m4a", ".aac", ".flac", ".wma", ".opus", ".webm", ".mp4", ".aiff", ".aif")
@@ -222,15 +243,19 @@ def _play_cmd(f, wait, loop):
 
     def run():
         while True:
-            p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             with _lock:
                 _procs.append(p)
-            p.wait()
+            _, err = p.communicate()
             with _lock:
                 if p in _procs:
                     _procs.remove(p)
                 else:
                     return                  # stop() された
+            if p.returncode != 0:           # 鳴らせなかった理由を出す（原因を調べるため）
+                print(f"[speaker] {cmd[0]} で鳴らせませんでした: {err.decode(errors='ignore').strip()}")
+                print("    → sudo robot_hat speaker setup を実行して再起動、または robot_hat doctor で原因を調べる")
+                return
             if not loop:
                 return
 
@@ -281,10 +306,10 @@ def busy():
 
 def _test_tone(freq=880, sec=0.3):
     """テスト音（ピッ）の wav を作る"""
-    f = os.path.join(tempfile.gettempdir(), f"speaker_test_{freq}.wav")
+    f = os.path.join(tempfile.gettempdir(), f"speaker_test_{freq}_st.wav")
     rate = 44100
     with wave.open(f, "wb") as w:
-        w.setnchannels(1)
+        w.setnchannels(2)                   # スピーカーに合わせてステレオ
         w.setsampwidth(2)
         w.setframerate(rate)
         n = int(rate * sec)
@@ -292,7 +317,8 @@ def _test_tone(freq=880, sec=0.3):
         frames = bytearray()
         for i in range(n):
             a = min(1.0, i / fade, (n - i) / fade)
-            frames += struct.pack("<h", int(20000 * a * math.sin(2 * math.pi * freq * i / rate)))
+            v = int(20000 * a * math.sin(2 * math.pi * freq * i / rate))
+            frames += struct.pack("<hh", v, v)
         w.writeframes(bytes(frames))
     return f
 
