@@ -115,6 +115,7 @@ FINE_SETTLE = 0.2       # 止まってから、カメラの位置が落ち着く
 FRONT_OFFSET = 40       # 車の中心から車体の先端（後端）までの距離[px]
 FRONT_REACH = max(FRONT_OFFSET, TIP_LEN)   # 前に一番出ている所（爪の先）までの距離[px]。ライン越え判定に使う
 SERVO_PIN = "P0"
+SERVO_RANGE = 180       # サーボが回れる角度の幅[度]（普通 180 / 270度サーボ 270 / 360度サーボ 360）。servo_test.py と同じにする
 SERVO_MIN, SERVO_MAX = 0, 90   # サーボを動かしてよい範囲[度]。どの命令でもこの外へは回さない
 SERVO_OPEN = 0          # はなす（腕が直立する）角度[度]
 SERVO_CLOSE = 90        # つかむ（腕を下ろす）角度[度]
@@ -240,7 +241,10 @@ def servo_to(a):
     if DRY_RUN or servo is None:
         print(f"  [サーボ] {a}°")
         return
-    servo.angle(a)
+    # servo.angle() は ±90° までしか受け付けないので、パルス幅[µs] に直して送る（servo_test.py と同じ計算）
+    #   500〜2500µs を SERVO_RANGE の幅に割り当てる（0° = 1500µs）
+    us = max(500, min(2500, 1500 + a / (SERVO_RANGE / 2) * 1000))
+    servo.pulse_width_percent(us / 20000 * 100)     # 50Hz = 1周期 20000µs
 
 
 def servo_off():

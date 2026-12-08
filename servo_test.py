@@ -11,6 +11,7 @@ servo_test.py - サーボの角度をブラウザのスライダーで調整す�
 
   画面でできること
     ・スライダー / 数字 / ←→キー で角度を変える（ゆっくり動かす速さも変えられる）
+    ・−360〜360° まで選べる。普通のサーボは ±90° まで。270/360度サーボは「サーボの種類」を変えると広く回る
     ・「今の角度を はなす / つかむ にする」で2つの角度を決める → 「はなす⇄つかむ テスト」で確かめる
     ・決めた角度は main_haku.py に貼る形で表示される（SERVO_OPEN / SERVO_CLOSE）
     ・「力を抜く」でサーボの信号を止める（手で動かせるようになる）
@@ -32,7 +33,11 @@ from urllib.parse import parse_qs, urlparse
 PORT = 8001
 PIN = "P0"              # サーボをつないだピン（画面でも変えられる）
 SPEED = 120             # 動かす速さ[度/秒]（画面でも変えられる。0 = 一気に動かす）
-LIMIT_MIN, LIMIT_MAX = -90, 90   # 画面で動かせる範囲[度]（腕が何かに当たるなら狭める）
+LIMIT_MIN, LIMIT_MAX = -90, 90   # 画面で動かせる範囲[度]（−360〜360 まで。腕が何かに当たるなら狭める）
+SERVO_RANGE = 180       # サーボが回れる角度の幅[度]（普通のサーボ 180 / 270度サーボ 270 / 360度サーボ 360）
+                        # パルス幅 PULSE_MIN〜PULSE_MAX がこの幅に対応する（0° = 真ん中 1500µs）
+PULSE_MIN, PULSE_MAX = 500, 2500   # サーボに送るパルス幅の範囲[µs]（これより外は送らない）
+ABS_LIMIT = 360         # 画面で選べる角度の最大[度]
 # ================================================
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,7 +62,7 @@ def main_haku_value(name, default):
 
 
 state = {
-    "pin": PIN, "speed": SPEED, "min": LIMIT_MIN, "max": LIMIT_MAX,
+    "pin": PIN, "speed": SPEED, "min": LIMIT_MIN, "max": LIMIT_MAX, "range": SERVO_RANGE,
     "open": main_haku_value("SERVO_OPEN", 0), "close": main_haku_value("SERVO_CLOSE", 90),
     "target": None, "angle": None, "on": False, "real": REAL, "busy": "",
     "resend": True,         # True なら、今の角度をもう一度サーボに送る（起動時・ピンを変えたとき）
@@ -65,7 +70,7 @@ state = {
 }
 if os.path.exists(SAVE):
     try:
-        state.update({k: v for k, v in json.load(open(SAVE)).items() if k in ("pin", "speed", "open", "close", "min", "max")})
+        state.update({k: v for k, v in json.load(open(SAVE)).items() if k in ("pin", "speed", "open", "close", "min", "max", "range")})
     except (OSError, ValueError):
         pass
 state["target"] = state["angle"] = state["open"]   # 最初は「はなす」の角度から
@@ -74,7 +79,7 @@ servo = None
 
 
 def save():
-    json.dump({k: state[k] for k in ("pin", "speed", "open", "close", "min", "max")}, open(SAVE, "w"), indent=1)
+    json.dump({k: state[k] for k in ("pin", "speed", "open", "close", "min", "max", "range")}, open(SAVE, "w"), indent=1)
 
 
 def open_servo(pin):
@@ -87,9 +92,10 @@ def open_servo(pin):
 
 
 def write(a):
-    """サーボに角度を送る"""
+    """サーボに角度を送る。Robot HAT の servo.angle() は ±90° までしか受け付けないので、
+    角度 → パルス幅[µs] に自分で直して送る（360度サーボなどの広い範囲も動かせるように）"""
     if REAL and servo is not None:
-        servo.angle(a)
+        servo.pulse_width_percent(pulse_us(a) / 20000 * 100)    # 50Hz = 1周期 20000µs
     state["on"] = True
 
 
@@ -154,9 +160,20 @@ def toggle_test(times=3, pause=0.6):
         state["busy"] = ""
 
 
+def raw_us(a):
+    """角度 → パルス幅[µs]（範囲で切る前）。SERVO_RANGE=180 なら −90°=500µs, 0°=1500µs, +90°=2500µs"""
+    mid, half = (PULSE_MIN + PULSE_MAX) / 2, (PULSE_MAX - PULSE_MIN) / 2
+    return mid + a / (state["range"] / 2) * half
+
+
 def pulse_us(a):
-    """角度 → パルス幅[µs]（Robot HAT の Servo: −90°=500µs, 0°=1500µs, +90°=2500µs）"""
-    return round(1500 + a / 90 * 1000)
+    """角度 → サーボに送るパルス幅[µs]（PULSE_MIN〜PULSE_MAX に収める）"""
+    return round(max(PULSE_MIN, min(PULSE_MAX, raw_us(a))))
+
+
+def reachable(a):
+    """その角度がサーボの回れる範囲の中か"""
+    return PULSE_MIN <= round(raw_us(a)) <= PULSE_MAX
 
 
 def local_ip():
@@ -228,6 +245,7 @@ svg{width:100%;height:auto;display:block}
     <div id=sim class=banner hidden>お試しモード：robot_hat が無いので、絵だけ動きます。本物を動かすにはラズパイで servo_test.py を起動してください。</div>
     <div class=big><span class=v id=ang>-</span><span class=u>°</span>
       <span class=u id=us></span><span class=u id=busy></span></div>
+    <div id=over class=banner hidden></div>
     <input type=range id=sl min=-90 max=90 step=1>
     <div class=ticks><span id=tmin>-90°</span><span>0°</span><span id=tmax>90°</span></div>
     <div class=row style="margin-top:10px">
@@ -245,7 +263,7 @@ svg{width:100%;height:auto;display:block}
       <circle cx=150 cy=150 r=12 fill="currentColor" fill-opacity=".2"/>
       <line id=arm x1=150 y1=150 x2=150 y2=50 stroke="#2f6fed" stroke-width=10 stroke-linecap=round/>
       <circle cx=150 cy=150 r=5 fill="#fff"/>
-      <text x=150 y=190 text-anchor=middle font-size=12 fill="currentColor" fill-opacity=".6">0° = 真上（はなす） / 90° = 前へ下ろす（つかむ）の想定</text>
+      <text x=150 y=190 text-anchor=middle font-size=12 fill="currentColor" fill-opacity=".6">0° = 真上 / ＋ は時計回り（イメージ）</text>
     </svg>
   </section>
 </div>
@@ -272,8 +290,15 @@ svg{width:100%;height:auto;display:block}
     <div class=row style="justify-content:space-between"><span>動かす速さ</span><b id=spv></b></div>
     <input type=range id=sp min=0 max=360 step=10>
     <p class=hint>0 = 一気に動かす。腕が暴れる・ラズパイが落ちるなら遅くする</p>
+    <div class=row style="margin-top:10px">サーボの種類 <select id=rng style="width:auto">
+      <option value=180>普通のサーボ（180°）</option><option value=270>270度サーボ</option><option value=360>360度サーボ</option>
+    </select></div>
+    <p class=hint>サーボが回れる幅。500〜2500µs をこの角度に割り当てる（0° = 真ん中）</p>
     <div class=row style="margin-top:10px">ピン <select id=pin></select></div>
-    <div class=row style="margin-top:10px">範囲 <input type=number id=mn step=1> 〜 <input type=number id=mx step=1> °</div>
+    <div class=row style="margin-top:10px">範囲 <input type=number id=mn step=1 min=-360 max=360> 〜 <input type=number id=mx step=1 min=-360 max=360> °</div>
+    <div class=row style="margin-top:6px">
+      <button onclick="lim(-90,90)">±90</button><button onclick="lim(-180,180)">±180</button><button onclick="lim(-360,360)">±360</button>
+    </div>
     <p class=hint>腕が何かに当たる角度まで行かないように狭める</p>
     <div class=row style="margin-top:10px"><button onclick="fetch('/release')">力を抜く</button></div>
     <p class=hint>信号を止めて、手で動かせるようにする（もう一度角度を変えると力が入る）</p>
@@ -297,6 +322,8 @@ document.addEventListener('keydown', e => {
   if (d) { e.preventDefault(); go((S.target ?? 0) + d * (e.shiftKey ? 5 : 1)); }
 });
 $('sp').oninput = () => { $('spv').textContent = $('sp').value + ' °/秒'; fetch('/speed?v=' + $('sp').value); };
+function lim(a, b) { fetch(`/limits?min=${a}&max=${b}`).then(poll); }
+$('rng').onchange = () => fetch('/range?v=' + $('rng').value).then(poll);
 $('pin').onchange = () => fetch('/pin?p=' + $('pin').value).then(poll);
 $('mn').onchange = $('mx').onchange = () => fetch(`/limits?min=${$('mn').value}&max=${$('mx').value}`).then(poll);
 function arc(a, color) {   // 角度 a の位置に印
@@ -319,9 +346,13 @@ function poll() {
     if (document.activeElement != $('mn')) $('mn').value = s.min;
     if (document.activeElement != $('mx')) $('mx').value = s.max;
     $('pin').value = s.pin;
+    if (document.activeElement != $('rng')) $('rng').value = String(s.range);
+    $('over').hidden = s.reach;
+    $('over').textContent = `この角度は今のサーボ（±${s.reach_deg}°）では回れません。${s.us} µs で止まっています。` +
+      '270/360度サーボなら「設定 → サーボの種類」を変える';
     $('v_open').textContent = s.open + '°'; $('v_close').textContent = s.close + '°';
     const lo = Math.min(s.open, s.close), hi = Math.max(s.open, s.close);
-    $('code').textContent = `SERVO_PIN = "${s.pin}"\nSERVO_MIN, SERVO_MAX = ${lo}, ${hi}\nSERVO_OPEN = ${s.open}\nSERVO_CLOSE = ${s.close}`;
+    $('code').textContent = `SERVO_PIN = "${s.pin}"\nSERVO_RANGE = ${s.range}\nSERVO_MIN, SERVO_MAX = ${lo}, ${hi}\nSERVO_OPEN = ${s.open}\nSERVO_CLOSE = ${s.close}`;
     const r = s.angle * Math.PI / 180;
     $('arm').setAttribute('x2', 150 + 100 * Math.sin(r)); $('arm').setAttribute('y2', 150 - 100 * Math.cos(r));
     $('arcs').innerHTML = arc(s.open, '#1f9d55') + arc(s.close, '#d64545');
@@ -355,6 +386,8 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     s = dict(state)
                 s["us"] = pulse_us(s["angle"])
+                s["reach"] = reachable(s["angle"])
+                s["reach_deg"] = _num(state["range"] / 2)
                 s["open"], s["close"] = _num(s["open"]), _num(s["close"])
                 return self.reply(json.dumps(s), "application/json")
             if p == "/set":
@@ -379,8 +412,13 @@ class Handler(BaseHTTPRequestHandler):
                     open_servo(state["pin"])
                     state["released"], state["resend"] = False, True   # 新しいピンに今の角度を送り直す
                 save()
+            elif p == "/range":
+                with lock:
+                    state["range"] = max(10, min(720, float(q["v"])))
+                    state["resend"] = True                      # 同じ角度でもパルス幅が変わるので送り直す
+                save()
             elif p == "/limits":
-                lo, hi = sorted((max(-90, float(q["min"])), min(90, float(q["max"]))))
+                lo, hi = sorted((max(-ABS_LIMIT, float(q["min"])), min(ABS_LIMIT, float(q["max"]))))
                 state["min"], state["max"] = _num(lo), _num(hi)
                 go(state["target"])                             # 範囲の外にいたら中へ戻す
                 save()
