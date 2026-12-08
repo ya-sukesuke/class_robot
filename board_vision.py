@@ -587,6 +587,26 @@ def register(color, name):
     selected.update(id=name, x=None, y=None)
     return "ok"
 
+def next_name(color, taken):
+    """色の名前＋空いている一番小さい番号（例: green1 が使われていれば green2）"""
+    n = 1
+    while f"{color}{n}" in taken:
+        n += 1
+    return f"{color}{n}"
+
+def register_all():
+    """今見えている未登録の物体を、左から順に 色＋番号 の名前で全部登録する。登録した数を返す"""
+    with lock:
+        dets = [d for d in latest_dets if not d["registered"]]
+    with tlock:
+        taken = {o["name"] for o in cfg["objects"]}
+        for d in sorted(dets, key=lambda d: (d["x"], d["y"])):
+            name = next_name(d["color"], taken)
+            taken.add(name)
+            _register(d, d["color"], name)
+    selected.update(id=None, x=None, y=None)
+    return len(dets)
+
 def _register(hit, color, name):
     old = hit["id"] if hit["registered"] else None     # 登録済みの物体の名前・色を変更
     objs = [o for o in cfg["objects"] if o["name"] not in (name, old)]
@@ -671,12 +691,28 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 .cam div{padding:4px 8px}
 .cam.on{border-color:var(--accent)}
 .cam:hover{border-color:var(--sub)}
+.guide{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;border-radius:8px;
+  background:var(--chip);font-size:13.5px;border-left:4px solid var(--sub)}
+.guide.todo{border-left-color:var(--warn)} .guide.done{border-left-color:var(--ok)}
+.guide b{font-size:15px}
+.guide button{margin-left:auto}
+.chip .cnt{font-size:11px;color:var(--sub)}
+.tabs{display:flex;gap:4px;background:var(--chip);padding:3px;border-radius:10px}
+.tab{border:0;background:transparent;color:var(--sub);padding:6px 14px;border-radius:8px;display:flex;align-items:center;gap:6px;font-weight:600}
+.tab .n{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--sub);color:var(--card);font-size:11px}
+.tab.on{background:var(--card);color:var(--fg);box-shadow:var(--shadow)}
+.tab.on .n{background:var(--accent);color:#fff}
+main[hidden]{display:none}
 details summary{cursor:pointer;color:var(--sub);font-size:13px}
 pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding:8px;border-radius:8px;margin:8px 0 0}
 </style>
 
 <header>
   <h1>Board Vision</h1>
+  <nav class=tabs>
+    <button class=tab data-tab=corner><span class=n>1</span>四隅の指定</button>
+    <button class=tab data-tab=reg><span class=n>2</span>物体の登録</button>
+  </nav>
   <div class=pills>
     <span class=pill><span class=dot id=d_cam></span>カメラ <b id=p_cam>-</b></span>
     <span class=pill><span class=dot id=d_corner></span>四隅 <b id=p_corner>-</b></span>
@@ -686,7 +722,44 @@ pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding
   </div>
 </header>
 
-<main>
+<!-- ① 四隅の指定 -->
+<main id=page-corner hidden>
+<div class=col>
+  <section class=card>
+    <h2>カメラ映像 — 盤の四隅をクリック</h2>
+    <div class=view><img id=raw alt="カメラ映像"></div>
+    <p class=hint>盤の四隅を4回クリック（順番は自由）。4点そろったら、それ以上クリックしても変わりません。</p>
+  </section>
+</div>
+<div class=col>
+  <section class=card>
+    <h2>四隅</h2>
+    <div class=guide id=cguide></div>
+    <div class="row" style="margin-top:10px">
+      <button id=resetbtn>四隅リセット（やり直す）</button>
+    </div>
+    <div class=msg id=cmsg></div>
+  </section>
+  <section class=card>
+    <h2>補正後の盤面（確認用）</h2>
+    <div class=view><img id=board2 alt="補正後の盤面" style="cursor:default"></div>
+    <p class=hint>盤がまっすぐ長方形に写っていればOK。終わったら「② 物体の登録」へ。</p>
+  </section>
+  <section class=card>
+    <h2>カメラ<span class=r>
+      <button class=small id=cambtn>カメラを切り替え</button>
+      <button class=small id=snapbtn>画像を保存</button></span></h2>
+    <div id=campanel hidden>
+      <div class=lab id=camlab>カメラを探しています…</div>
+      <div class=cams id=cams></div>
+    </div>
+    <p class=hint>天井のカメラが映っていないときは「カメラを切り替え」で選び直す。</p>
+  </section>
+</div>
+</main>
+
+<!-- ② 物体の登録 -->
+<main id=page-reg hidden>
 <div class=col>
   <section class=card>
     <h2>盤面<span class=r>
@@ -698,22 +771,18 @@ pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding
     <p class=hint>物体をクリックすると選択できます。登録済みは色つきの枠と名前、未登録は灰色の枠と「?」で表示されます（未登録はラズパイへ送りません）。</p>
   </section>
   <section class=card>
-    <h2><span class=n>1</span>カメラ映像 — 盤の四隅を指定<span class=r>
-      <button class=small id=cambtn>カメラを切り替え</button>
-      <button class=small onclick="fetch('/reset')">四隅リセット</button>
-      <button class=small id=snapbtn>画像を保存</button></span></h2>
-    <div id=campanel hidden>
-      <div class=lab id=camlab>カメラを探しています…</div>
-      <div class=cams id=cams></div>
-    </div>
-    <div class=view><img id=raw alt="カメラ映像"></div>
-    <p class=hint>盤の四隅を4回クリック（順番は自由。5回目でやり直し）。</p>
+    <h2>設定</h2>
+    <div class=row style="justify-content:space-between"><span>彩度しきい値</span><b id=cmv></b></div>
+    <input type=range id=cm min=10 max=200>
+    <p class=hint>白線や影まで拾うなら上げる／物体が欠けるなら下げる（「マスク表示」で白く写る所が物体）</p>
+    <details style="margin-top:10px"><summary>送信データ（確認用）</summary><pre id=out></pre></details>
   </section>
 </div>
 
 <div class=col>
   <section class=card>
-    <h2><span class=n>2</span>物体を登録</h2>
+    <h2>物体を登録</h2>
+    <div class=guide id=guide></div>
     <div class=step>
       <div class=lab>① 物体を選ぶ（盤面の映像をクリックしても選べます）</div>
       <div class=chips id=dets></div>
@@ -723,7 +792,7 @@ pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding
       <div class=sel id=sel>なし</div>
     </div>
     <div class=step>
-      <div class=lab>② 色</div>
+      <div class=lab>② 色（自動で選ばれます。違っていたら押し直す）</div>
       <div class=colors>
         <button class=cb data-c=red style="background:#d63a3a" title=red></button>
         <button class=cb data-c=orange style="background:#f08a1c" title=orange></button>
@@ -733,11 +802,12 @@ pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding
       </div>
     </div>
     <div class=step>
-      <div class=lab>③ 名前（半角英数字）</div>
+      <div class=lab>③ 名前（自動で入ります。変えてもOK・半角英数字）</div>
       <div class=row>
         <input type=text id=objname placeholder="例: green1" autocomplete=off>
         <button class=primary id=regbtn>登録</button>
       </div>
+      <p class=hint>Enter キーでも登録できます。登録すると次の未登録の物体が自動で選ばれます。</p>
       <div class=msg id=msg></div>
     </div>
   </section>
@@ -745,14 +815,6 @@ pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding
   <section class=card>
     <h2>登録済み<span class=r><button class="small danger" id=clearbtn>全部消す</button></span></h2>
     <div id=tbl></div>
-  </section>
-
-  <section class=card>
-    <h2>設定</h2>
-    <div class=row style="justify-content:space-between"><span>彩度しきい値</span><b id=cmv></b></div>
-    <input type=range id=cm min=10 max=200>
-    <p class=hint>白線や影まで拾うなら上げる／物体が欠けるなら下げる</p>
-    <details style="margin-top:10px"><summary>送信データ（確認用）</summary><pre id=out></pre></details>
   </section>
 </div>
 </main>
@@ -770,17 +832,67 @@ function pos(img, e) {
 }
 function msg(t, cls) { $('msg').textContent = t || ''; $('msg').className = 'msg ' + (cls || ''); }
 function setColor(c) {
+  if (c != selColor && autoName && sel && !sel.registered) {
+    selColor = c; $('objname').value = suggest(c);     // 色を変えたら、提案する名前も変える
+  }
   selColor = c;
   document.querySelectorAll('.cb').forEach(b => b.classList.toggle('on', b.dataset.c == c));
 }
-function showSel(d) {
+let autoName = true;      // 名前欄が自動の提案のままか（自分で書き換えたら false）
+function suggest(color) {  // 色の名前＋空いている一番小さい番号
+  const taken = new Set(regObjs.map(o => o.name));
+  let n = 1; while (taken.has(color + n)) n++;
+  return color + n;
+}
+function showSel(d, keepMsg) {
   if (d.error) { msg(d.error, 'err'); return; }
   sel = d;
-  $('objname').value = d.registered ? d.id : '';
   setColor(d.color);
-  msg('');
+  $('objname').value = d.registered ? d.id : suggest(d.color);
+  autoName = !d.registered;
+  if (!keepMsg) msg('');
   renderSel(); renderDets();
-  if (!d.registered) $('objname').focus();
+  $('objname').focus(); $('objname').select();
+}
+$('objname').oninput = () => { autoName = false; };
+function selectNext(keepMsg) {   // 一番左の未登録の物体を選ぶ（無ければ選択を外す）
+  const u = lastJ && lastJ.unregistered.slice().sort((a, b) => a.x - b.x)[0];
+  if (u) fetch(`/select?x=${u.x}&y=${u.y}`).then(r => r.json()).then(d => showSel(d, keepMsg));
+  else { sel = null; renderSel(); renderDets(); fetch('/unselect'); }
+}
+function registerAll() {
+  const n = lastJ ? lastJ.unregistered.length : 0;
+  if (!n) return;
+  if (!confirm(`未登録の物体 ${n} 個を、色＋番号（例: green1）の名前でまとめて登録しますか？`)) return;
+  fetch('/register_all').then(r => r.json()).then(r => {
+    msg(`${r.n} 個を登録しました。色と名前が合っているか一覧で確かめてください`, 'ok');
+    sel = null; renderSel(); load();
+  });
+}
+function renderGuide() {   // 中身が変わったときだけ書き換える（ボタンを押している最中に消えないように）
+  const g = {className: '', innerHTML: ''};
+  _guide(g);
+  const key = g.className + g.innerHTML;
+  if (key != renderGuide.key) {
+    renderGuide.key = key; $('guide').className = g.className; $('guide').innerHTML = g.innerHTML;
+  }
+}
+function _guide(g) {
+  if (!lastJ || lastJ.corners < 4) {
+    g.className = 'guide todo'; g.innerHTML = '<span>まず <b>①</b> のカメラ映像で盤の四隅を指定してください</span>'; return;
+  }
+  const n = lastJ.unregistered.length, m = (lastJ.missing || []).length;
+  if (n) {
+    g.className = 'guide todo';
+    g.innerHTML = `<span>未登録の物体が <b>${n} 個</b> あります（映像の「?」）</span>
+      <button class=small onclick="registerAll()">まとめて登録</button>`;
+  } else if (regObjs.length) {
+    g.className = 'guide done';
+    g.innerHTML = m ? `<span>すべて登録済み（${regObjs.length} 個）。ただし <b>${m} 個</b> が今見えていません</span>`
+                    : `<span>✓ すべて登録済み（${regObjs.length} 個）。ラズパイへ送信中</span>`;
+  } else {
+    g.className = 'guide'; g.innerHTML = '<span>物体が見えていません。盤に物体を置いてください</span>';
+  }
 }
 function renderSel() {
   if (!sel) { $('sel').textContent = 'なし'; return; }
@@ -793,26 +905,59 @@ function selectAt(x, y) { fetch(`/select?x=${x}&y=${y}`).then(r => r.json()).the
 function selectId(id) { fetch(`/select?id=${encodeURIComponent(id)}`).then(r => r.json()).then(showSel); }
 
 document.querySelectorAll('.cb').forEach(b => b.onclick = () => setColor(b.dataset.c));
-$('raw').onclick = e => { const [x, y] = pos($('raw'), e); fetch(`/click?x=${x}&y=${y}`); };
+$('raw').onclick = e => {
+  if (lastJ && lastJ.corners >= 4) {
+    $('cmsg').className = 'msg err'; $('cmsg').textContent = '4点とも指定済みです。やり直すときは「四隅リセット」を押してください';
+    return;
+  }
+  const [x, y] = pos($('raw'), e); fetch(`/click?x=${x}&y=${y}`); $('cmsg').textContent = '';
+};
+$('resetbtn').onclick = () => { fetch('/reset'); $('cmsg').textContent = ''; };
+// --- タブ ---
+let tab = null;
+function setTab(t) {
+  tab = t;
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.tab == t));
+  $('page-corner').hidden = t != 'corner'; $('page-reg').hidden = t != 'reg';
+  try { localStorage.setItem('bv_tab', t); } catch (e) {}
+  connectAll();
+}
+document.querySelectorAll('.tab').forEach(b => b.onclick = () => setTab(b.dataset.tab));
+function renderCGuide() {
+  const n = lastJ ? lastJ.corners : 0, g = $('cguide');
+  const html = n >= 4 ? '<span>✓ 四隅を指定済み。次は <b>② 物体の登録</b></span>'
+                      : `<span>カメラ映像で盤の角をクリック（<b>${n} / 4</b>）</span>`;
+  if (g.dataset.h != html) { g.dataset.h = html; g.innerHTML = html; g.className = 'guide ' + (n >= 4 ? 'done' : 'todo'); }
+}
 $('board').onclick = e => { const [x, y] = pos($('board'), e); selectAt(x, y); };
 // --- 映像の受信 ---
 // ・マスクは表示しているときだけ受け取る（ブラウザは同じサーバーへの同時接続が6本までなので、本数を減らす）
 // ・タブを裏にしたら止める（タブを複数開いても接続が足りなくならないように）
 // ・切れた／止まったら自動でつなぎ直す
-const streams = {board: true, raw: true, mask: false};
+// 表示しているタブの映像だけ受け取る
+const SRC = {raw: 'raw', board2: 'board', board: 'board', mask: 'mask'};
+let showMask = false;
+function wanted(k) {
+  if (document.hidden || !tab) return false;
+  if (tab == 'corner') return k == 'raw' || k == 'board2';
+  return k == 'board' || (k == 'mask' && showMask);
+}
+const streams = SRC;
 function connect(k) {
-  $(k).src = (streams[k] && !document.hidden) ? `/stream/${k}?t=${Date.now()}` : '';
+  const on = wanted(k), img = $(k);
+  if (on && !img.dataset.on) img.src = `/stream/${SRC[k]}?t=${Date.now()}`;
+  if (!on && img.dataset.on) img.src = '';
+  img.dataset.on = on ? '1' : '';
 }
 function connectAll() { Object.keys(streams).forEach(connect); }
 Object.keys(streams).forEach(k => {
-  $(k).onerror = () => { if (streams[k] && !document.hidden) setTimeout(() => connect(k), 1000); };
+  $(k).onerror = () => { if (wanted(k)) setTimeout(() => { $(k).dataset.on = ''; connect(k); }, 1000); };
 });
 let serverDown = false;   // サーバーとの通信が途切れたら、戻ったときに映像もつなぎ直す
 document.addEventListener('visibilitychange', connectAll);
-connectAll();
 $('maskbtn').onclick = () => {
   const v = $('boardview').classList.toggle('showmask');
-  streams.mask = v; connect('mask');
+  showMask = v; connect('mask');
   $('maskbtn').textContent = v ? 'マスクを隠す' : 'マスク表示';
 };
 $('snapbtn').onclick = () => fetch('/snapshot').then(r => r.text()).then(t => alert(t));
@@ -827,9 +972,10 @@ function doRegister() {
   if (!/^[A-Za-z0-9_-]+$/.test(n)) return msg('名前は半角英数字で入力してください', 'err');
   fetch(`/register?color=${selColor}&name=${encodeURIComponent(n)}`).then(r => r.text()).then(t => {
     if (t == 'ok') {
-      msg(`${n}（${selColor}）を登録しました。次の物体を選んでください`, 'ok');
-      sel = {...sel, id: n, color: selColor, registered: true};
-      renderSel();
+      msg(`✓ ${n}（${selColor}）を登録しました`, 'ok');
+      regObjs = regObjs.concat([{name: n}]);          // 次の名前の提案にすぐ反映する
+      // 次の未登録の物体を自動で選ぶ（今登録した物体が一覧から消えるのを少し待つ）
+      setTimeout(() => fetch('/result').then(r => r.json()).then(j => { lastJ = j; selectNext(true); }), 300);
     } else msg(t, 'err');
     load();
   });
@@ -866,7 +1012,7 @@ function del(name) { fetch('/delete?name=' + encodeURIComponent(name)).then(() =
 
 function load() {
   fetch('/cfg').then(r => r.json()).then(c => {
-    regObjs = c.objects; renderTable();
+    regObjs = c.objects; renderTable(); renderGuide();
     if (document.activeElement != $('cm')) { $('cm').value = c.chroma_min; $('cmv').textContent = c.chroma_min; }
   });
 }
@@ -900,7 +1046,16 @@ function poll() {
     if (sel && !sel.registered && j.selected && !j.selected.registered) { sel.x = j.selected.x; sel.y = j.selected.y; renderSel(); }
     const key = JSON.stringify([j.corners, j.objects.map(o => o.id + o.color), j.unregistered.map(o => o.color + Math.round(o.x / 20)), j.selected && [j.selected.x, j.selected.y], j.missing]);
     if (key != poll.key) { poll.key = key; renderDets(); renderTable(); }
-    if (serverDown) { serverDown = false; connectAll(); }
+    renderGuide();
+    if (serverDown) {      // サーバーが戻った → 映像をつなぎ直す
+      serverDown = false;
+      Object.keys(SRC).forEach(k => { $(k).dataset.on = ''; connect(k); });
+    }
+    if (!tab) {            // 最初に開くタブ：前回のタブ。無ければ四隅が未指定なら①、指定済みなら②
+      let t = null; try { t = localStorage.getItem('bv_tab'); } catch (e) {}
+      setTab(t || (j.corners < 4 ? 'corner' : 'reg'));
+    }
+    renderCGuide();
   }).catch(() => { serverDown = true; }).finally(() => setTimeout(poll, 500));
 }
 load(); poll();
@@ -943,8 +1098,8 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:          # ブラウザを閉じた・再読み込みした（Windows の ConnectionAbortedError も含む）
                 return
         if u.path == "/click":
-            if len(cfg["corners"]) >= 4:
-                cfg["corners"] = []
+            if len(cfg["corners"]) >= 4:            # 4点そろったら、リセットするまで変えない（うっかりクリック対策）
+                return self.reply(b"full")
             cfg["corners"] = cfg["corners"] + [[float(q["x"][0]) * raw_scale, float(q["y"][0]) * raw_scale]]
             save()
         elif u.path == "/snapshot":
@@ -983,6 +1138,8 @@ class Handler(BaseHTTPRequestHandler):
                     selected.update(id=None, x=d["x"], y=d["y"])
                 body = {k: d[k] for k in ("id", "color", "x", "y", "registered")}
             return self.reply(json.dumps(body).encode(), "application/json")
+        elif u.path == "/register_all":
+            return self.reply(json.dumps({"n": register_all()}).encode(), "application/json")
         elif u.path == "/unselect":
             selected.update(id=None, x=None, y=None)
         elif u.path == "/register":
