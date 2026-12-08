@@ -25,7 +25,7 @@ from urllib.parse import urlparse, parse_qs
 PI_IP = "192.168.96.201"      # ラズパイのIPアドレス
 PI_PORT = 5005                # car_receiver.py と合わせる
 SEND_HZ = 10                  # ラズパイへ送る頻度[回/秒]
-CAM_ID = 1                    # USBカメラ
+CAM_ID = 2                    # USBカメラ
 CAP_W, CAP_H = 1920, 1080     # カメラの解像度（高いほどQRが読みやすい。非対応なら自動で下がる）
 RAW_VIEW_W = 960              # ブラウザに表示するカメラ映像の横幅[px]（表示用に縮小するだけ）
 BOARD_W, BOARD_H = 600, 300   # 補正後の盤面画像サイズ[px]。盤の実寸の縦横比に合わせる（main_haku.py と同じ値にする）
