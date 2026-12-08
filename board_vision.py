@@ -91,6 +91,7 @@ cam = {"id": cfg.get("cam_id", CAM_ID), "req": None, "open": False}   # 使っ�
 lock = threading.Lock()
 tlock = threading.Lock()       # 追跡データ（tracker・登録）用
 jpgs = {"raw": None, "board": None, "mask": None}
+jpg_ver = [0]                 # 画像を更新するたびに増やす（同じ画像を何度も送らないため）
 result = {}
 latest_dets = []              # クリック登録用（直近フレームの物体と輪郭）
 # ブラウザで選択中の物体（映像に白丸で表示）。登録済みなら id に名前、未登録なら id=None で位置 x, y で追う
@@ -354,11 +355,12 @@ def probe_cams():
 
 def no_camera_view(msg):
     """カメラが無いときにブラウザへ出す画像"""
-    img = np.full((BOARD_H, BOARD_W, 3), (32, 28, 26), np.uint8)
-    put_label(img, msg, (30, BOARD_H // 2), scale=0.6, bg=(32, 28, 26))
+    img = np.full((BOARD_H, BOARD_W, 3), (70, 60, 55), np.uint8)
+    put_label(img, msg, (20, BOARD_H // 2), scale=0.55, bg=(40, 40, 200))
     j = cv2.imencode(".jpg", img)[1].tobytes()
     with lock:
         jpgs["raw"] = jpgs["board"] = jpgs["mask"] = j
+        jpg_ver[0] += 1
         result.clear()
         result.update({"objects": [], "missing": [], "car": None, "unregistered": [], "selected": None,
                        "corners": len(cfg["corners"])})
@@ -392,6 +394,7 @@ def loop():
     last_car, last_car_t = None, 0
     last_err_t = 0
     cap, fails, warned = None, 0, None
+    last_dark_t = 0
 
     while True:
         if cam["req"] is not None:                  # ブラウザでカメラを切り替えた
@@ -420,126 +423,138 @@ def loop():
             time.sleep(0.05)
             continue
         fails = 0
-        corners4 = list(cfg["corners"])
-        chroma_min = cfg["chroma_min"]
+        if time.time() - last_dark_t > 5 and frame.mean() < 3:     # 真っ黒な画像が来ている
+            last_dark_t = time.time()
+            print(f"カメラ {cam['id']} の画像が真っ黒です（レンズのふた／カメラの使用許可／"
+                  "別のアプリがカメラを使っていないか確かめる。違うカメラなら「カメラを切り替え」）")
+        try:      # 1フレームの処理でエラーが出ても、映像を止めずに次のフレームへ進む
+            corners4 = list(cfg["corners"])
+            chroma_min = cfg["chroma_min"]
 
-        raw = cv2.resize(frame, (RAW_VIEW_W, int(frame.shape[0] / raw_scale)))   # 表示用に縮小
-        pts = [(int(x / raw_scale), int(y / raw_scale)) for x, y in corners4]
-        if len(pts) == 4:
-            cv2.polylines(raw, [np.array(order(pts), np.int32)], True, (80, 220, 120), 1, cv2.LINE_AA)
-        for i, (x, y) in enumerate(pts):
-            cv2.circle(raw, (x, y), 7, (255, 255, 255), -1, cv2.LINE_AA)
-            cv2.circle(raw, (x, y), 5, (60, 60, 230), -1, cv2.LINE_AA)
-            put_label(raw, str(i + 1), (x + 10, y - 8), bg=(60, 60, 230))
+            raw = cv2.resize(frame, (RAW_VIEW_W, int(frame.shape[0] / raw_scale)))   # 表示用に縮小
+            pts = [(int(x / raw_scale), int(y / raw_scale)) for x, y in corners4]
+            if len(pts) == 4:
+                cv2.polylines(raw, [np.array(order(pts), np.int32)], True, (80, 220, 120), 1, cv2.LINE_AA)
+            for i, (x, y) in enumerate(pts):
+                cv2.circle(raw, (x, y), 7, (255, 255, 255), -1, cv2.LINE_AA)
+                cv2.circle(raw, (x, y), 5, (60, 60, 230), -1, cv2.LINE_AA)
+                put_label(raw, str(i + 1), (x + 10, y - 8), bg=(60, 60, 230))
 
-        out = {"objects": [], "missing": [], "car": None, "unregistered": [], "selected": None,
-               "corners": len(corners4)}
-        dets = []
-        if len(corners4) == 4:
-            M = cv2.getPerspectiveTransform(order(corners4), dst)
-            board = cv2.warpPerspective(frame, M, (BOARD_W, BOARD_H))
-            blur = cv2.GaussianBlur(board, (5, 5), 0)
-            vis = board.copy()
-            cv2.line(vis, (0, LINE_Y - 1), (BOARD_W, LINE_Y - 1), (0, 220, 255), 2)
+            out = {"objects": [], "missing": [], "car": None, "unregistered": [], "selected": None,
+                   "corners": len(corners4)}
+            dets = []
+            if len(corners4) == 4:
+                M = cv2.getPerspectiveTransform(order(corners4), dst)
+                board = cv2.warpPerspective(frame, M, (BOARD_W, BOARD_H))
+                blur = cv2.GaussianBlur(board, (5, 5), 0)
+                vis = board.copy()
+                cv2.line(vis, (0, LINE_Y - 1), (BOARD_W, LINE_Y - 1), (0, 220, 255), 2)
 
-            # --- 色の濃い領域 = 物体 ---
-            b16 = blur.astype(np.int16)
-            chroma = b16.max(2) - b16.min(2)          # RGBの最大-最小（白・黒・灰色は小さい）
-            mask = ((chroma > chroma_min) * 255).astype(np.uint8)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            for c in cnts:
-                if cv2.contourArea(c) < MIN_AREA:
-                    continue
-                m = cv2.moments(c)
-                cx, cy = int(m["m10"] / m["m00"]), int(m["m01"] / m["m00"])
-                inner = np.zeros(mask.shape, np.uint8)
-                cv2.drawContours(inner, [c], -1, 255, -1)
-                bb, gg, rr = cv2.mean(blur, inner & mask)[:3]
-                rgb = [int(rr), int(gg), int(bb)]
-                dets.append({"color": classify(rgb), "x": cx, "y": cy,
-                             "crossed": cy > LINE_Y, "rgb": rgb, "_cnt": c})
+                # --- 色の濃い領域 = 物体 ---
+                b16 = blur.astype(np.int16)
+                chroma = b16.max(2) - b16.min(2)          # RGBの最大-最小（白・黒・灰色は小さい）
+                mask = ((chroma > chroma_min) * 255).astype(np.uint8)
+                mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+                cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                for c in cnts:
+                    if cv2.contourArea(c) < MIN_AREA:
+                        continue
+                    m = cv2.moments(c)
+                    cx, cy = int(m["m10"] / m["m00"]), int(m["m01"] / m["m00"])
+                    inner = np.zeros(mask.shape, np.uint8)
+                    cv2.drawContours(inner, [c], -1, 255, -1)
+                    bb, gg, rr = cv2.mean(blur, inner & mask)[:3]
+                    rgb = [int(rr), int(gg), int(bb)]
+                    dets.append({"color": classify(rgb), "x": cx, "y": cy,
+                                 "crossed": cy > LINE_Y, "rgb": rgb, "_cnt": c})
 
-            # --- 登録した名前を付ける ---
-            with tlock:
-                dets, missing = tracker.update(dets)
-            out["missing"] = missing
-            sel = follow_selected(dets)
-            for d in dets:
-                c = d["_cnt"]
-                cx, cy = d["x"], d["y"]
-                col = BGR_DRAW.get(d["color"], (255, 255, 255))
-                if d["registered"]:                      # 登録済み：色の太枠＋名前
-                    cv2.drawContours(vis, [c], -1, col, 2, cv2.LINE_AA)
-                    put_label(vis, d["id"] + (" !" if d["crossed"] else ""), (cx + 8, cy - 6), bg=col,
-                              fg=(0, 0, 0) if d["color"] in ("yellow", "orange") else (255, 255, 255))
-                else:                                    # 未登録：細い灰色の枠だけ（送信しない）
-                    cv2.drawContours(vis, [c], -1, (170, 170, 170), 1, cv2.LINE_AA)
-                    put_label(vis, "?", (cx + 8, cy - 6), fg=(220, 220, 220), scale=0.45)
-                cv2.circle(vis, (cx, cy), 3, (255, 255, 255), -1, cv2.LINE_AA)
-                if d["registered"]:
-                    out["objects"].append({k: d[k] for k in
-                                           ("id", "color", "x", "y", "crossed", "registered", "rgb")})
-                else:
-                    out["unregistered"].append({k: d[k] for k in ("color", "x", "y")})
-            if sel is not None:
-                cv2.circle(vis, (sel["x"], sel["y"]), 26, (255, 255, 255), 2, cv2.LINE_AA)
-                cv2.circle(vis, (sel["x"], sel["y"]), 29, (0, 0, 0), 1, cv2.LINE_AA)
-            out["selected"] = None if sel is None else {k: sel[k] for k in ("id", "color", "x", "y", "registered")}
+                # --- 登録した名前を付ける ---
+                with tlock:
+                    dets, missing = tracker.update(dets)
+                out["missing"] = missing
+                sel = follow_selected(dets)
+                for d in dets:
+                    c = d["_cnt"]
+                    cx, cy = d["x"], d["y"]
+                    col = BGR_DRAW.get(d["color"], (255, 255, 255))
+                    if d["registered"]:                      # 登録済み：色の太枠＋名前
+                        cv2.drawContours(vis, [c], -1, col, 2, cv2.LINE_AA)
+                        put_label(vis, d["id"] + (" !" if d["crossed"] else ""), (cx + 8, cy - 6), bg=col,
+                                  fg=(0, 0, 0) if d["color"] in ("yellow", "orange") else (255, 255, 255))
+                    else:                                    # 未登録：細い灰色の枠だけ（送信しない）
+                        cv2.drawContours(vis, [c], -1, (170, 170, 170), 1, cv2.LINE_AA)
+                        put_label(vis, "?", (cx + 8, cy - 6), fg=(220, 220, 220), scale=0.45)
+                    cv2.circle(vis, (cx, cy), 3, (255, 255, 255), -1, cv2.LINE_AA)
+                    if d["registered"]:
+                        out["objects"].append({k: d[k] for k in
+                                               ("id", "color", "x", "y", "crossed", "registered", "rgb")})
+                    else:
+                        out["unregistered"].append({k: d[k] for k in ("color", "x", "y")})
+                if sel is not None:
+                    cv2.circle(vis, (sel["x"], sel["y"]), 26, (255, 255, 255), 2, cv2.LINE_AA)
+                    cv2.circle(vis, (sel["x"], sel["y"]), 29, (0, 0, 0), 1, cv2.LINE_AA)
+                out["selected"] = None if sel is None else {k: sel[k] for k in ("id", "color", "x", "y", "registered")}
 
-            # --- QRで車検出 ---
-            try:
-                car = detect_car(frame, M, corners4)
-            except Exception:                      # 検出で予期しないエラーが出ても認識ループは止めない
-                if time.time() - last_err_t > 5:   # 毎フレーム出すと読めないので5秒に1回
-                    last_err_t = time.time()
-                    print("車の検出でエラー（プログラムの不具合の可能性）:")
-                    traceback.print_exc()
-                car = None
-                qr_state["c"], qr_state["found"] = None, False
-            now = time.time()
-            if car:
-                last_car, last_car_t = car, now
-            elif last_car and now - last_car_t < CAR_HOLD:
-                car = last_car
-            out["car_found"] = bool(qr_state["found"])
-            out["car_info"] = None
-            if qr_state["found"]:
-                cv2.polylines(raw, [(car["raw_pts"] / raw_scale).astype(np.int32)], True, (255, 0, 255), 2,
-                              cv2.LINE_AA)
-                out["car_info"] = {"kind": car["kind"], "px": car["qr_px"]}
-            if car:
-                out["car"] = {k: car[k] for k in ("text", "x", "y", "angle")}
-                cv2.polylines(vis, [car["pts"].astype(np.int32)], True, (255, 0, 255), 2, cv2.LINE_AA)
-                cv2.arrowedLine(vis, (car["x"], car["y"]), (int(car["front"][0]), int(car["front"][1])),
-                                (255, 0, 255), 2, cv2.LINE_AA, tipLength=0.3)
-                put_label(vis, f"{car['angle']:.0f} deg", (car["x"] + 10, car["y"] + 22), bg=(160, 0, 160))
-        else:
-            vis = np.zeros((BOARD_H, BOARD_W, 3), np.uint8)
-            mask = vis[:, :, 0]
-            vis[:] = (32, 28, 26)
-            put_label(vis, f"Click 4 board corners on camera view  ({len(corners4)}/4)",
-                      (30, BOARD_H // 2), scale=0.6, bg=(32, 28, 26))
+                # --- QRで車検出 ---
+                try:
+                    car = detect_car(frame, M, corners4)
+                except Exception:                      # 検出で予期しないエラーが出ても認識ループは止めない
+                    if time.time() - last_err_t > 5:   # 毎フレーム出すと読めないので5秒に1回
+                        last_err_t = time.time()
+                        print("車の検出でエラー（プログラムの不具合の可能性）:")
+                        traceback.print_exc()
+                    car = None
+                    qr_state["c"], qr_state["found"] = None, False
+                now = time.time()
+                if car:
+                    last_car, last_car_t = car, now
+                elif last_car and now - last_car_t < CAR_HOLD:
+                    car = last_car
+                out["car_found"] = bool(qr_state["found"])
+                out["car_info"] = None
+                if qr_state["found"]:
+                    cv2.polylines(raw, [(car["raw_pts"] / raw_scale).astype(np.int32)], True, (255, 0, 255), 2,
+                                  cv2.LINE_AA)
+                    out["car_info"] = {"kind": car["kind"], "px": car["qr_px"]}
+                if car:
+                    out["car"] = {k: car[k] for k in ("text", "x", "y", "angle")}
+                    cv2.polylines(vis, [car["pts"].astype(np.int32)], True, (255, 0, 255), 2, cv2.LINE_AA)
+                    cv2.arrowedLine(vis, (car["x"], car["y"]), (int(car["front"][0]), int(car["front"][1])),
+                                    (255, 0, 255), 2, cv2.LINE_AA, tipLength=0.3)
+                    put_label(vis, f"{car['angle']:.0f} deg", (car["x"] + 10, car["y"] + 22), bg=(160, 0, 160))
+            else:
+                vis = np.zeros((BOARD_H, BOARD_W, 3), np.uint8)
+                mask = vis[:, :, 0]
+                vis[:] = (32, 28, 26)
+                put_label(vis, f"Click 4 board corners on camera view  ({len(corners4)}/4)",
+                          (30, BOARD_H // 2), scale=0.6, bg=(32, 28, 26))
 
-        with lock:
-            latest_frame = frame
-            latest_dets = dets
-            jpgs["raw"] = cv2.imencode(".jpg", raw)[1].tobytes()
-            jpgs["board"] = cv2.imencode(".jpg", vis)[1].tobytes()
-            jpgs["mask"] = cv2.imencode(".jpg", mask)[1].tobytes()
-            result.clear()
-            result.update(out)
-        if time.time() - last_send > 1 / SEND_HZ:
-            send = {k: out[k] for k in ("objects", "missing", "car")}   # 登録した物体と車だけ送る
-            send["t"] = time.time()
-            try:
-                sock.sendto(json.dumps(send).encode(), (PI_IP, PI_PORT))
-            except OSError as e:
-                print("送信エラー:", e)
-            last_send = time.time()
-        if time.time() - last_print > 1:
-            print({k: out[k] for k in ("objects", "missing", "car")})
-            last_print = time.time()
+            with lock:
+                latest_frame = frame
+                latest_dets = dets
+                jpgs["raw"] = cv2.imencode(".jpg", raw)[1].tobytes()
+                jpgs["board"] = cv2.imencode(".jpg", vis)[1].tobytes()
+                jpgs["mask"] = cv2.imencode(".jpg", mask)[1].tobytes()
+                jpg_ver[0] += 1
+                result.clear()
+                result.update(out)
+            if time.time() - last_send > 1 / SEND_HZ:
+                send = {k: out[k] for k in ("objects", "missing", "car")}   # 登録した物体と車だけ送る
+                send["t"] = time.time()
+                try:
+                    sock.sendto(json.dumps(send).encode(), (PI_IP, PI_PORT))
+                except OSError as e:
+                    print("送信エラー:", e)
+                last_send = time.time()
+            if time.time() - last_print > 1:
+                print({k: out[k] for k in ("objects", "missing", "car")})
+                last_print = time.time()
+        except Exception:
+            if time.time() - last_err_t > 5:   # 毎フレーム出すと読めないので5秒に1回
+                last_err_t = time.time()
+                print("映像の処理でエラー（このフレームは飛ばします）:")
+                traceback.print_exc()
+            time.sleep(0.05)
 
 def find_hit(x, y):
     """クリック位置の物体を返す（外していても 30px 以内なら一番近い物体）"""
@@ -677,8 +692,8 @@ pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding
     <h2>盤面<span class=r>
       <button class=small id=maskbtn>マスク表示</button></span></h2>
     <div class=view id=boardview>
-      <img id=board src=/stream/board alt="補正後の盤面">
-      <img class=mask src=/stream/mask alt="マスク">
+      <img id=board alt="補正後の盤面">
+      <img class=mask id=mask alt="マスク">
     </div>
     <p class=hint>物体をクリックすると選択できます。登録済みは色つきの枠と名前、未登録は灰色の枠と「?」で表示されます（未登録はラズパイへ送りません）。</p>
   </section>
@@ -691,7 +706,7 @@ pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding
       <div class=lab id=camlab>カメラを探しています…</div>
       <div class=cams id=cams></div>
     </div>
-    <div class=view><img id=raw src=/stream/raw alt="カメラ映像"></div>
+    <div class=view><img id=raw alt="カメラ映像"></div>
     <p class=hint>盤の四隅を4回クリック（順番は自由。5回目でやり直し）。</p>
   </section>
 </div>
@@ -780,8 +795,24 @@ function selectId(id) { fetch(`/select?id=${encodeURIComponent(id)}`).then(r => 
 document.querySelectorAll('.cb').forEach(b => b.onclick = () => setColor(b.dataset.c));
 $('raw').onclick = e => { const [x, y] = pos($('raw'), e); fetch(`/click?x=${x}&y=${y}`); };
 $('board').onclick = e => { const [x, y] = pos($('board'), e); selectAt(x, y); };
+// --- 映像の受信 ---
+// ・マスクは表示しているときだけ受け取る（ブラウザは同じサーバーへの同時接続が6本までなので、本数を減らす）
+// ・タブを裏にしたら止める（タブを複数開いても接続が足りなくならないように）
+// ・切れた／止まったら自動でつなぎ直す
+const streams = {board: true, raw: true, mask: false};
+function connect(k) {
+  $(k).src = (streams[k] && !document.hidden) ? `/stream/${k}?t=${Date.now()}` : '';
+}
+function connectAll() { Object.keys(streams).forEach(connect); }
+Object.keys(streams).forEach(k => {
+  $(k).onerror = () => { if (streams[k] && !document.hidden) setTimeout(() => connect(k), 1000); };
+});
+let serverDown = false;   // サーバーとの通信が途切れたら、戻ったときに映像もつなぎ直す
+document.addEventListener('visibilitychange', connectAll);
+connectAll();
 $('maskbtn').onclick = () => {
   const v = $('boardview').classList.toggle('showmask');
+  streams.mask = v; connect('mask');
   $('maskbtn').textContent = v ? 'マスクを隠す' : 'マスク表示';
 };
 $('snapbtn').onclick = () => fetch('/snapshot').then(r => r.text()).then(t => alert(t));
@@ -869,7 +900,8 @@ function poll() {
     if (sel && !sel.registered && j.selected && !j.selected.registered) { sel.x = j.selected.x; sel.y = j.selected.y; renderSel(); }
     const key = JSON.stringify([j.corners, j.objects.map(o => o.id + o.color), j.unregistered.map(o => o.color + Math.round(o.x / 20)), j.selected && [j.selected.x, j.selected.y], j.missing]);
     if (key != poll.key) { poll.key = key; renderDets(); renderTable(); }
-  }).catch(() => {}).finally(() => setTimeout(poll, 500));
+    if (serverDown) { serverDown = false; connectAll(); }
+  }).catch(() => { serverDown = true; }).finally(() => setTimeout(poll, 500));
 }
 load(); poll();
 </script>"""
@@ -896,15 +928,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=f")
             self.end_headers()
+            sent, t_sent = -1, 0
             try:
                 while True:
                     with lock:
-                        j = jpgs.get(key)
-                    if j:
+                        j, ver = jpgs.get(key), jpg_ver[0]
+                    # 新しい画像が来たら送る。来なくても1秒に1回は送る（ブラウザ側で切れたと思われないように）
+                    if j and (ver != sent or time.time() - t_sent > 1):
                         self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
                                          % len(j) + j + b"\r\n")
-                    time.sleep(0.07)
-            except (BrokenPipeError, ConnectionResetError):
+                        self.wfile.flush()
+                        sent, t_sent = ver, time.time()
+                    time.sleep(0.03)
+            except OSError:          # ブラウザを閉じた・再読み込みした（Windows の ConnectionAbortedError も含む）
                 return
         if u.path == "/click":
             if len(cfg["corners"]) >= 4:
