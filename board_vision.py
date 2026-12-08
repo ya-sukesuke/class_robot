@@ -13,11 +13,12 @@ board_vision.py - 天井Webカメラで盤面を認識（ノートPCで実行）
 使い方:  pip install opencv-python numpy   （ArUco を使うなら OpenCV 4.7 以降。古い場合は opencv-contrib-python）
          python board_vision.py
          python board_vision.py --marker   ← 印刷用の ArUcoマーカー画像 aruco_marker.png を作る
+         python board_vision.py --cam 1    ← 1番のカメラを使う（ブラウザの「カメラを切り替え」でも選べる）
          ブラウザで http://localhost:8000 を開く
 """
 import cv2
 import numpy as np
-import json, threading, time, os, socket, sys, traceback
+import json, threading, time, os, socket, sys, traceback, base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -25,7 +26,9 @@ from urllib.parse import urlparse, parse_qs
 PI_IP = "192.168.96.201"      # ラズパイのIPアドレス
 PI_PORT = 5005                # car_receiver.py と合わせる
 SEND_HZ = 10                  # ラズパイへ送る頻度[回/秒]
-CAM_ID = 2                    # USBカメラ
+CAM_ID = 2                    # 最初に使うカメラの番号。ブラウザの「カメラを切り替え」で選び直せる（選んだ番号は保存される）
+                              # 起動時に指定するなら  python board_vision.py --cam 1
+CAM_SCAN = 6                  # 「カメラを切り替え」で 0〜この数−1 番のカメラを探す
 CAP_W, CAP_H = 1920, 1080     # カメラの解像度（高いほどQRが読みやすい。非対応なら自動で下がる）
 RAW_VIEW_W = 960              # ブラウザに表示するカメラ映像の横幅[px]（表示用に縮小するだけ）
 BOARD_W, BOARD_H = 600, 300   # 補正後の盤面画像サイズ[px]。盤の実寸の縦横比に合わせる（main_haku.py と同じ値にする）
@@ -84,6 +87,7 @@ elif CAR_MARKER in ("aruco", "auto"):
 latest_frame = None           # 画像保存ボタン用
 qr_state = {"c": None, "size": 0, "text": "", "text_t": 0, "found": False, "kind": None}   # 前回見つけたQR（カメラ画像の座標）
 raw_scale = 1.0               # カメラ画像 ÷ ブラウザ表示 の倍率（クリック座標の換算用）
+cam = {"id": cfg.get("cam_id", CAM_ID), "req": None, "open": False}   # 使っているカメラ / 切り替えの要求
 lock = threading.Lock()
 tlock = threading.Lock()       # 追跡データ（tracker・登録）用
 jpgs = {"raw": None, "board": None, "mask": None}
@@ -287,24 +291,84 @@ def follow_selected(dets):
     return d
 
 
-def loop():
-    global latest_dets, latest_frame
+def _video_capture(i):
     if sys.platform.startswith("win"):
-        cap = cv2.VideoCapture(CAM_ID, cv2.CAP_DSHOW)   # Windowsは起動が速いDirectShow
-    else:
-        cap = cv2.VideoCapture(CAM_ID)
+        return cv2.VideoCapture(i, cv2.CAP_DSHOW)   # Windowsは起動が速いDirectShow
+    return cv2.VideoCapture(i)
+
+
+def _first_frame(cap, tries=30):
+    """開いた直後は読めないことがあるので、少し待ちながら最初の1枚を読む"""
+    for _ in range(tries):
+        ok, f = cap.read()
+        if ok and f is not None:
+            return f
+        time.sleep(0.05)
+    return None
+
+
+def open_cam(i):
+    """カメラ i を高解像度で開く。戻り値: (cap, 最初の画像) または None"""
+    cap = _video_capture(i)
+    if not cap.isOpened():
+        cap.release()
+        return None
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))   # 高解像度でもコマ落ちしにくい形式
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAP_W)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAP_H)
-    if not cap.isOpened():
-        print("カメラが開けません。CAM_ID を 0/1/2 と変えて試してください")
-        os._exit(1)
+    f = _first_frame(cap)
+    if f is None:
+        cap.release()
+        return None
+    return cap, f
+
+
+def _thumb(i, f, current):
+    h, w = f.shape[:2]
+    t = cv2.resize(f, (240, int(240 * h / w)))
+    b = base64.b64encode(cv2.imencode(".jpg", t, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()).decode()
+    return {"id": i, "w": w, "h": h, "current": current, "img": "data:image/jpeg;base64," + b}
+
+
+def probe_cams():
+    """0〜CAM_SCAN−1 番のカメラを開いてみて、映ったものの番号と縮小画像を返す（切り替えの画面用）"""
+    res = []
+    for i in range(CAM_SCAN):
+        if i == cam["id"] and cam["open"]:          # 使用中のカメラは開き直さず、今の画像を使う
+            with lock:
+                f = latest_frame
+            if f is not None:
+                res.append(_thumb(i, f, True))
+            continue
+        cap = _video_capture(i)
+        try:
+            if not cap.isOpened():
+                continue
+            f = _first_frame(cap, 20)
+            if f is not None:
+                res.append(_thumb(i, f, False))
+        finally:
+            cap.release()
+    return res
+
+
+def no_camera_view(msg):
+    """カメラが無いときにブラウザへ出す画像"""
+    img = np.full((BOARD_H, BOARD_W, 3), (32, 28, 26), np.uint8)
+    put_label(img, msg, (30, BOARD_H // 2), scale=0.6, bg=(32, 28, 26))
+    j = cv2.imencode(".jpg", img)[1].tobytes()
+    with lock:
+        jpgs["raw"] = jpgs["board"] = jpgs["mask"] = j
+        result.clear()
+        result.update({"objects": [], "missing": [], "car": None, "unregistered": [], "selected": None,
+                       "corners": len(cfg["corners"])})
+
+
+def setup_cam(frame):
+    """カメラを開いた（切り替えた）ときの準備：表示の倍率と、四隅の座標の解像度換算"""
     global raw_scale
-    ok, frame = cap.read()
-    while not ok:
-        time.sleep(0.1); ok, frame = cap.read()
     fh, fw = frame.shape[:2]
-    print(f"カメラ解像度: {fw}x{fh}")
+    print(f"カメラ {cam['id']} を使います  解像度: {fw}x{fh}")
     raw_scale = fw / RAW_VIEW_W
     ow, oh = cfg.get("frame_size", [640, 480])      # 四隅を指定したときの解像度（旧設定は640x480）
     if cfg["corners"] and (ow, oh) != (fw, fh):
@@ -315,19 +379,47 @@ def loop():
             cfg["corners"] = []
             print("解像度の縦横比が変わったので、ブラウザで四隅を指定し直してください")
     cfg["frame_size"] = [fw, fh]
+    cfg["cam_id"] = cam["id"]
     save()
+
+
+def loop():
+    global latest_dets, latest_frame
     dst = np.float32([[0, 0], [BOARD_W, 0], [BOARD_W, BOARD_H], [0, BOARD_H]])
     font = cv2.FONT_HERSHEY_SIMPLEX
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     last_print = last_send = 0
     last_car, last_car_t = None, 0
     last_err_t = 0
+    cap, fails, warned = None, 0, None
 
     while True:
+        if cam["req"] is not None:                  # ブラウザでカメラを切り替えた
+            if cap is not None:
+                cap.release()
+            cap, cam["id"], cam["req"], cam["open"] = None, cam["req"], None, False
+        if cap is None:
+            r = open_cam(cam["id"])
+            if r is None:
+                if warned != cam["id"]:
+                    warned = cam["id"]
+                    print(f"カメラ {cam['id']} が開けません。ブラウザの「カメラを切り替え」で選んでください")
+                no_camera_view(f"Camera {cam['id']} not available - choose another camera")
+                time.sleep(1)
+                continue
+            cap, frame = r
+            cam["open"], fails, warned = True, 0, None
+            setup_cam(frame)
         ok, frame = cap.read()
         if not ok:
+            fails += 1
+            if fails > 60:                           # 3秒くらい読めない → 抜かれた？ 開き直す
+                print("カメラの画像が来ません。開き直します")
+                cap.release()
+                cap, cam["open"] = None, False
             time.sleep(0.05)
             continue
+        fails = 0
         corners4 = list(cfg["corners"])
         chroma_min = cfg["chroma_min"]
 
@@ -556,6 +648,14 @@ td.mono{font-variant-numeric:tabular-nums;color:var(--sub)}
 .miss{color:var(--ng);font-size:12px}
 .empty{color:var(--sub);font-size:13px;padding:4px 0}
 input[type=range]{width:100%;accent-color:var(--accent)}
+.lab{font-size:12px;color:var(--sub);margin-bottom:6px}
+#campanel{margin-bottom:12px;padding:10px;border-radius:8px;background:var(--chip)}
+.cams{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+.cam{border:2px solid transparent;border-radius:8px;overflow:hidden;cursor:pointer;background:var(--card);font-size:12.5px}
+.cam img{width:100%;display:block}
+.cam div{padding:4px 8px}
+.cam.on{border-color:var(--accent)}
+.cam:hover{border-color:var(--sub)}
 details summary{cursor:pointer;color:var(--sub);font-size:13px}
 pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding:8px;border-radius:8px;margin:8px 0 0}
 </style>
@@ -563,6 +663,7 @@ pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding
 <header>
   <h1>Board Vision</h1>
   <div class=pills>
+    <span class=pill><span class=dot id=d_cam></span>カメラ <b id=p_cam>-</b></span>
     <span class=pill><span class=dot id=d_corner></span>四隅 <b id=p_corner>-</b></span>
     <span class=pill><span class=dot id=d_car></span>車 <b id=p_car>-</b></span>
     <span class=pill><span class=dot id=d_obj></span>登録物体 <b id=p_obj>-</b></span>
@@ -583,8 +684,13 @@ pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding
   </section>
   <section class=card>
     <h2><span class=n>1</span>カメラ映像 — 盤の四隅を指定<span class=r>
+      <button class=small id=cambtn>カメラを切り替え</button>
       <button class=small onclick="fetch('/reset')">四隅リセット</button>
       <button class=small id=snapbtn>画像を保存</button></span></h2>
+    <div id=campanel hidden>
+      <div class=lab id=camlab>カメラを探しています…</div>
+      <div class=cams id=cams></div>
+    </div>
     <div class=view><img id=raw src=/stream/raw alt="カメラ映像"></div>
     <p class=hint>盤の四隅を4回クリック（順番は自由。5回目でやり直し）。</p>
   </section>
@@ -735,11 +841,23 @@ function load() {
 }
 $('cm').oninput = () => { $('cmv').textContent = $('cm').value; fetch('/chroma?v=' + $('cm').value); };
 
+$('cambtn').onclick = () => {
+  const p = $('campanel');
+  if (!p.hidden) { p.hidden = true; return; }
+  p.hidden = false; $('cams').innerHTML = ''; $('camlab').textContent = 'カメラを探しています…（数秒かかります）';
+  fetch('/cameras').then(r => r.json()).then(list => {
+    $('camlab').textContent = list.length ? '使うカメラをクリック（天井のUSBカメラを選ぶ）' : 'カメラが見つかりません。USBの接続を確かめてください';
+    $('cams').innerHTML = list.map(c => `<div class="cam${c.current ? ' on' : ''}" onclick="useCam(${c.id})">
+      <img src="${c.img}"><div><b>カメラ ${c.id}</b> ${c.w}×${c.h}${c.current ? '（使用中）' : ''}</div></div>`).join('');
+  });
+};
+function useCam(i) { fetch('/camera?id=' + i).then(() => { $('campanel').hidden = true; }); }
 function pill(dot, txt, cls, t) { $(dot).className = 'dot ' + cls; $(txt).textContent = t; }
 function poll() {
   fetch('/result').then(r => r.json()).then(j => {
     lastJ = j;
     $('out').textContent = JSON.stringify({objects: j.objects, missing: j.missing, car: j.car}, null, 1);
+    pill('d_cam', 'p_cam', j.cam_open ? 'ok' : 'ng', `${j.cam}${j.cam_open ? '' : '（開けない）'}`);
     pill('d_corner', 'p_corner', j.corners == 4 ? 'ok' : 'warn', `${j.corners}/4`);
     if (j.corners < 4) pill('d_car', 'p_car', '', '-');
     else if (j.car_found && j.car) pill('d_car', 'p_car', 'ok', `${j.car_info ? j.car_info.kind : ''} ${Math.round(j.car.angle)}°`);
@@ -853,9 +971,14 @@ class Handler(BaseHTTPRequestHandler):
             save()
         elif u.path == "/cfg":
             return self.reply(json.dumps(cfg).encode(), "application/json")
+        elif u.path == "/cameras":
+            return self.reply(json.dumps(probe_cams()).encode(), "application/json")
+        elif u.path == "/camera":
+            cam["req"] = int(q["id"][0])
+            print(f"カメラ {cam['req']} に切り替えます")
         elif u.path == "/result":
             with lock:
-                body = json.dumps(result).encode()
+                body = json.dumps({**result, "cam": cam["id"], "cam_open": cam["open"]}).encode()
             return self.reply(body, "application/json")
         self.reply(b"ok")
 
@@ -876,6 +999,8 @@ if __name__ == "__main__":
     if "--marker" in sys.argv:
         make_marker()
         sys.exit()
+    if "--cam" in sys.argv:
+        cam["id"] = int(sys.argv[sys.argv.index("--cam") + 1])
     threading.Thread(target=loop, daemon=True).start()
     print(f"ブラウザで http://localhost:{PORT} を開いてください（送信先 {PI_IP}:{PI_PORT}）")
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
