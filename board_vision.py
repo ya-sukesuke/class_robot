@@ -40,6 +40,9 @@ CAR_MARKER = "auto"           # 車の目印: "aruco"（推奨・小さくても
 ARUCO_ID = 0                  # 車に貼る ArUcoマーカーの ID（DICT_4X4_50）。これ以外のIDは無視する
 CAR_ANGLE_OFFSET = 0          # マーカー(QR)の上辺が車のどちらを向いているか: 前=0, 左=90, 右=-90, 後ろ=180
                               # （QRの中身は何でもOK。読んだ文字列は "text" として送るだけ）
+MAX_OBJECTS = 7               # 登録できる物体の数。登録した物体以外（8個目以降・ノイズ・他の色の物）は無視する
+TRACK_DIST = 100              # 登録物体の最後の位置からこの距離[px]より遠い色領域には、その名前を付けない
+                              # （物体が車の陰に隠れたとき、遠くの別の物に名前が移るのを防ぐ）
 SELECT_DIST = 40              # 未登録の物体を選択中、この距離[px]以内に動いたものは同じ物体として選択し続ける
 PORT = 8000
 CONF = "board_config.json"    # 四隅・登録物体の保存先
@@ -130,7 +133,9 @@ class Tracker:
             for o in cfg["objects"]:
                 if o["color"] == d["color"]:
                     px, py = self.pos.get(o["name"], (o["x"], o["y"]))
-                    pairs.append((np.hypot(d["x"] - px, d["y"] - py), i, o["name"]))
+                    dist = np.hypot(d["x"] - px, d["y"] - py)
+                    if dist <= TRACK_DIST:          # 遠すぎるものは同じ物体とみなさない（無視する）
+                        pairs.append((dist, i, o["name"]))
         # 近い順に 1対1 で確定
         used_d, seen = set(), set()
         for _, i, name in sorted(pairs):
@@ -582,6 +587,9 @@ def register(color, name):
     hit = selected_det()
     if hit is None:
         return "選択中の物体が見えていません。もう一度物体を選び直してください"
+    names = {o["name"] for o in cfg["objects"]}
+    if not hit["registered"] and name not in names and len(names) >= MAX_OBJECTS:
+        return f"登録できるのは {MAX_OBJECTS} 個までです。いらない物体を削除してから登録してください"
     with tlock:
         _register(hit, color, name)
     selected.update(id=name, x=None, y=None)
@@ -595,12 +603,13 @@ def next_name(color, taken):
     return f"{color}{n}"
 
 def register_all():
-    """今見えている未登録の物体を、左から順に 色＋番号 の名前で全部登録する。登録した数を返す"""
+    """今見えている未登録の物体を、左から順に 色＋番号 の名前で登録する（合わせて MAX_OBJECTS 個まで）。登録した数を返す"""
     with lock:
         dets = [d for d in latest_dets if not d["registered"]]
     with tlock:
         taken = {o["name"] for o in cfg["objects"]}
-        for d in sorted(dets, key=lambda d: (d["x"], d["y"])):
+        dets = sorted(dets, key=lambda d: (d["x"], d["y"]))[:max(0, MAX_OBJECTS - len(taken))]
+        for d in dets:
             name = next_name(d["color"], taken)
             taken.add(name)
             _register(d, d["color"], name)
@@ -825,6 +834,7 @@ const COLORS = {red:'#d63a3a', orange:'#f08a1c', yellow:'#f2cc1d', green:'#1c9a6
 let sel = null;          // 選択中 {id, color, x, y, registered}
 let selColor = null;
 let lastJ = null, regObjs = [];
+const MAX_OBJ = __MAX_OBJ__;   // 登録できる物体の数（これ以外は無視）
 
 function pos(img, e) {
   const b = img.getBoundingClientRect();
@@ -861,9 +871,9 @@ function selectNext(keepMsg) {   // 一番左の未登録の物体を選ぶ（�
   else { sel = null; renderSel(); renderDets(); fetch('/unselect'); }
 }
 function registerAll() {
-  const n = lastJ ? lastJ.unregistered.length : 0;
-  if (!n) return;
-  if (!confirm(`未登録の物体 ${n} 個を、色＋番号（例: green1）の名前でまとめて登録しますか？`)) return;
+  const n = Math.min(lastJ ? lastJ.unregistered.length : 0, MAX_OBJ - regObjs.length);
+  if (n <= 0) return;
+  if (!confirm(`未登録の物体 ${n} 個を（左から順に）、色＋番号（例: green1）の名前でまとめて登録しますか？`)) return;
   fetch('/register_all').then(r => r.json()).then(r => {
     msg(`${r.n} 個を登録しました。色と名前が合っているか一覧で確かめてください`, 'ok');
     sel = null; renderSel(); load();
@@ -882,7 +892,12 @@ function _guide(g) {
     g.className = 'guide todo'; g.innerHTML = '<span>まず <b>①</b> のカメラ映像で盤の四隅を指定してください</span>'; return;
   }
   const n = lastJ.unregistered.length, m = (lastJ.missing || []).length;
-  if (n) {
+  if (regObjs.length >= MAX_OBJ) {
+    g.className = 'guide done';
+    g.innerHTML = (m ? `<span>${MAX_OBJ} 個登録済み。ただし <b>${m} 個</b> が今見えていません</span>`
+                     : `<span>✓ ${MAX_OBJ} 個登録済み。ラズパイへ送信中</span>`)
+                + (n ? `<span>（ほかの ${n} 個の「?」は無視します）</span>` : '');
+  } else if (n) {
     g.className = 'guide todo';
     g.innerHTML = `<span>未登録の物体が <b>${n} 個</b> あります（映像の「?」）</span>
       <button class=small onclick="registerAll()">まとめて登録</button>`;
@@ -1076,7 +1091,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         if u.path == "/":
-            page = PAGE.replace("__PI__", f"{PI_IP}:{PI_PORT}")
+            page = PAGE.replace("__PI__", f"{PI_IP}:{PI_PORT}").replace("__MAX_OBJ__", str(MAX_OBJECTS))
             return self.reply(page.encode(), "text/html; charset=utf-8")
         if u.path.startswith("/stream/"):
             key = u.path.split("/")[-1]
