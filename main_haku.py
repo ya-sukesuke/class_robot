@@ -112,9 +112,9 @@ FINE_SETTLE = 0.2       # 止まってから、カメラの位置が落ち着く
 FRONT_OFFSET = 40       # 車の中心から車体の先端（後端）までの距離[px]
 FRONT_REACH = max(FRONT_OFFSET, TIP_LEN)   # 前に一番出ている所（爪の先）までの距離[px]。ライン越え判定に使う
 SERVO_PIN = "P0"
-SERVO_MIN, SERVO_MAX = 0, 90   # サーボを動かしてよい範囲[度]。どの命令でもこの外へは回さない
+SERVO_MIN, SERVO_MAX = 0, 80   # サーボを動かしてよい範囲[度]。どの命令でもこの外へは回さない
 SERVO_OPEN = 0          # はなす（腕が直立する）角度[度]
-SERVO_CLOSE = 90        # つかむ（腕を下ろす）角度[度]
+SERVO_CLOSE = 80        # つかむ（腕を下ろす）角度[度]
 #   ※ 直立と下ろすが逆なら、SERVO_OPEN と SERVO_CLOSE を入れ替える（python3 main_haku.py servo で確かめる）
 SERVO_WAIT = 0.6        # サーボが動き終わるまで待つ時間[秒]
 
