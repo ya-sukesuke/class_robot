@@ -26,6 +26,9 @@ main_haku.py - ロボット綱引き 自動制御「後引き」作戦（ラズ�
 
   ※ ブロックは「ラインに垂直な白線（レーン）」の上にある前提。
     レーンの x 座標が分かっていれば LANE_XS に書く（空ならブロックの x を使う）
+  ※ フィールドは2種類あり、カメラから見ると盤が 180度 回って写ることがある。
+    FIELD = "auto" なら、起動時に「車から見て物体がある方＝相手側」として向きを自動で合わせる
+    （間違えると物体と真逆へ進むので、まず python3 main_haku.py field で確かめる）
 
 使い方
   python3 main_haku.py          自動制御
@@ -33,6 +36,7 @@ main_haku.py - ロボット綱引き 自動制御「後引き」作戦（ラズ�
   python3 main_haku.py line     ライントレースだけを LINE_TEST_TIME 秒試す（ゲイン調整用）
   python3 main_haku.py back     後退だけを LINE_TEST_TIME 秒試す（カメラ必要）
   python3 main_haku.py watch    「引かれた」判定だけを表示する（モーターは動かさない。カメラ必要）
+  python3 main_haku.py field    自陣の向き（フィールドが180度回って写っていないか）の判定を表示する
   python3 main_haku.py servo    サーボの角度を確かめる（o=はなす / c=つかむ / 数字=その角度）
 
   1. ノートPC で board_vision.py を起動し、四隅の指定とブロックの登録をしておく
@@ -57,11 +61,25 @@ BOARD_W, BOARD_H = 600, 300   # 補正後の盤面画像サイズ[px]。board_vi
 LINE_Y = 300                  # 中央のライン（仕切り）の y[px]。
                               # 四隅を「自陣の端」と「中央の仕切り」でクリックしているので、仕切りは補正後の画像の下端(=BOARD_H)
                               # ※ board_vision と BOARD_H が違うと、自陣の物体がすべて「相手側」扱いになり、何も狙わない
+FIELD = "auto"                # フィールドは2種類あり、カメラから見ると盤が 180度 回って写ることがある。
+                              #   "auto"   … 起動時に自動で判定する（ふつうはこれ）
+                              #   "top"    … 自陣は必ず画像の上側（y が小さい方）に写る
+                              #   "bottom" … 自陣は必ず画像の下側（y が大きい方）に写る
 OUR_SIDE = "top"              # 自陣が補正後の盤面画像の 上(y < LINE_Y) なら "top"、下なら "bottom"
+                              # （FIELD = "auto" のときは起動時に上書きされる。判定できなければこの値を使う）
 SAFE_MARGIN = 30              # 盤の端からこの距離[px]より外へは進まない（外周壁に当てない）
 LINE_MARGIN = 10              # 車の先端はラインからこの距離[px]より相手側へ出さない（反則防止）
 LANE_XS = []                  # ブロックが乗っている白線（レーン）の x 座標[px]。例: [150, 300, 450]
                               # 空なら、ブロックの x をそのままレーンとして使う
+#   ※ LINE_Y と HOME_LINE_Y は「自陣が上側に写るとき」の値を書く。
+#     自陣が下側に写るとき（180度回って見えるフィールド）は、上下を反転した値（BOARD_H − 値）が自動で使われる
+
+# --- 自陣の向きの自動判定（FIELD = "auto" のとき）---
+#   手がかり： ① 車から見て物体がある方が相手側（物体は自分と相手の間にあるため）
+#              ② 物体が見えなければ、車がいる方が自陣（自陣の奥に置いてスタートするため）
+FIELD_FIND_TIME = 4.0         # 車と物体が見えるのをこの秒数まで待つ
+FIELD_MIN_DIST = 20           # 車と物体の y の差がこれ[px]未満のときは、どちらが相手側か決めない
+FIELD_SAMPLES = 5             # この回数ぶん見て、多かった方を採用する（カメラの揺れ・誤検出の対策）
 
 # --- 相手に引かれたかの判断 ---
 PULLED_DIST = 25        # 一番自陣寄りにあった位置から、これ以上[px]相手側へ動いたら「引かれた」
@@ -85,6 +103,9 @@ TURN_IN_PLACE_DEG = 30  # 向きのずれがこれより大きければ、その
 SPIN_SLOW_DEG = 15      # ずれがこれ以下[度]なら、旋回を「少し回して止まる」をくり返す（行き過ぎ防止。大きいと遅い）
 SPIN_PULSE = 0.06       # 少しずつ回すときの1回の回転時間[秒]
 FACE_TOL = 10           # ラインの方を向いたとみなす向きのずれ[度]（走りながらライン／カメラで直すので厳しくしない）
+AIM_AT_OBJ = True       # True: 「ラインの方」ではなく「物体の方」を向いて進む（物体めがけて動く）
+AIM_MAX_DEG = 25        # ただし、ラインの方向からこの角度[度]までしか傾けない
+                        # （レーンのライントレースから外れないように。0 にすると今まで通りラインの方を向く）
 TURN_SIGN = 1           # 目標と逆向きに曲がっていく場合は -1 にする
 
 # --- 回り込み・つかむ ---
@@ -191,8 +212,27 @@ LOST_TIME = 1.0         # 狙ったブロックがこの秒数見えなければ
 LOOP_DT = 0.05          # 制御の周期[秒]
 # ================================================
 
-OPP = 1 if OUR_SIDE == "top" else -1    # 相手側へ向かうときの y の増える向き
-FACE_LINE_ANGLE = 90 * OPP              # ラインの方を向いたときの車の角度（下=+90, 上=-90）
+LINE_Y_CFG, HOME_LINE_Y_CFG = LINE_Y, HOME_LINE_Y   # 設定に書いた値（自陣が上側に写るときの y）
+OPP = 1                                 # 相手側へ向かうときの y の増える向き（apply_side で決まる）
+FACE_LINE_ANGLE = 90                    # ラインの方を向いたときの車の角度（下=+90, 上=-90）
+
+
+def apply_side(side, why="", show=True):
+    """自陣が盤面画像のどちら側に写るかを決めて、y に関わる設定を合わせる。
+    "bottom"（180度回って写っている）なら、設定の y を上下反転（BOARD_H − y）して使う"""
+    global OUR_SIDE, OPP, FACE_LINE_ANGLE, LINE_Y, HOME_LINE_Y
+    OUR_SIDE = side
+    OPP = 1 if side == "top" else -1
+    FACE_LINE_ANGLE = 90 * OPP
+    LINE_Y = LINE_Y_CFG if side == "top" else BOARD_H - LINE_Y_CFG
+    HOME_LINE_Y = HOME_LINE_Y_CFG if side == "top" else BOARD_H - HOME_LINE_Y_CFG
+    if show:
+        print(f"自陣 = 盤面画像の{'上' if side == 'top' else '下'}側 / "
+              f"相手側 = y が{'増える' if OPP == 1 else '減る'}方向 / "
+              f"ライン y={LINE_Y} / 中央の白線 y={HOME_LINE_Y} {why}")
+
+
+apply_side(OUR_SIDE, show=False)
 
 
 # ---------------- モーター・サーボ ----------------
@@ -392,9 +432,19 @@ def aim(car, x, y):
     return math.hypot(dx, dy), wrap180(bearing - car["angle"]) * TURN_SIGN
 
 
-def face_err(car):
-    """ラインの方を向く角度とのずれ[度]（+ なら右へ回る）"""
-    return wrap180(FACE_LINE_ANGLE - car["angle"]) * TURN_SIGN
+def aim_angle(car, obj=None):
+    """向きたい角度[度]。基本はラインの方向だが、物体が横にずれていれば
+    AIM_MAX_DEG まで物体の方へ傾ける（＝物体めがけて進む）"""
+    if obj is None or car is None or not AIM_AT_OBJ:
+        return FACE_LINE_ANGLE
+    bearing = math.degrees(math.atan2(obj["y"] - car["y"], obj["x"] - car["x"]))
+    d = wrap180(bearing - FACE_LINE_ANGLE)
+    return FACE_LINE_ANGLE + max(-AIM_MAX_DEG, min(AIM_MAX_DEG, d))
+
+
+def face_err(car, obj=None):
+    """向きたい方向（物体の方／ラインの方）とのずれ[度]（+ なら右へ回る）"""
+    return wrap180(aim_angle(car, obj) - car["angle"]) * TURN_SIGN
 
 
 def point_ahead(car, d):
@@ -1074,8 +1124,9 @@ def align_y(target):
     """4. ラインの方を向き、レーンをライントレース＋カメラで car_pos_obj まで進む
     → つかむ → 引く → はなす → 中央の白線まで後退"""
     print("y 合わせ: レーンを car_pos_obj まで進む")
-    # 分かれ目：しっかり前（レーンの方向）を向いてから進む
-    if not turn_to(FACE_LINE_ANGLE, JUNCTION_TOL, JUNCTION_CHECKS):
+    # 分かれ目：しっかり前（物体＝レーンの方向）を向いてから進む
+    car, objs = sense()
+    if not turn_to(aim_angle(car, objs.get(target)), JUNCTION_TOL, JUNCTION_CHECKS):
         return False
     center_on_line()
     lf.reset()
@@ -1110,6 +1161,39 @@ def align_y(target):
     return False
 
 
+def detect_field():
+    """「自陣が盤面画像のどちら側に写っているか」を起動時に決める（FIELD = "auto" のとき）。
+    フィールドは2種類あり、カメラから見ると盤が 180度 回って写ることがある。
+    これを間違えると、y の向きが逆になって物体と真逆へ進んでしまう"""
+    if FIELD in ("top", "bottom"):
+        apply_side(FIELD, "（FIELD で固定）")
+        return
+    print("自陣の向きを判定中…（車と物体が見えるのを待つ）")
+    votes = []
+    t0 = time.time()
+    while len(votes) < FIELD_SAMPLES and time.time() - t0 < FIELD_FIND_TIME:
+        car, objs = car_receiver.get_location()
+        if car is not None and objs:
+            ys = sorted(o["y"] for o in objs.values())
+            mid = ys[len(ys) // 2]              # 物体の y の真ん中（1個だけ外れていても大丈夫なように）
+            if abs(mid - car["y"]) >= FIELD_MIN_DIST:
+                votes.append("top" if mid > car["y"] else "bottom")
+        time.sleep(0.1)
+    if votes:
+        side = max(("top", "bottom"), key=votes.count)
+        apply_side(side, f"（車から見て物体がある方を相手側にした: {votes.count(side)}/{len(votes)}回）")
+        return
+    car, _ = car_receiver.get_location()
+    if car is None:
+        apply_side(OUR_SIDE, "（車が見えないので設定のまま。board_vision.py を確認）")
+    elif abs(car["y"] - BOARD_H / 2) >= FIELD_MIN_DIST:
+        apply_side("top" if car["y"] < BOARD_H / 2 else "bottom",
+                   "（物体が見えないので、車がいる方を自陣にした）")
+    else:
+        apply_side("top" if math.sin(math.radians(car["angle"])) > 0 else "bottom",
+                   "（物体が見えないので、車が向いている方を相手側にした）")
+
+
 def line_start():
     """スタート直後の作戦。正面の物体を引く → 引かれた物体を中央の白線を使って取り返す"""
     grab_front()
@@ -1127,6 +1211,7 @@ def line_start():
 # ---------------- メイン（状態遷移） ----------------
 def main():
     car_receiver.start()
+    detect_field()                      # フィールドの向き（180度回って写っていないか）を先に決める
     gripper(False)                      # 最初は開いておく
 
     if USE_LINE_START:
@@ -1212,15 +1297,15 @@ def main():
                         msg = f"レーンの手前へ（残り {d:.0f}px）{act}"
 
                 elif phase == "FACE":
-                    fe = face_err(car)
+                    fe = face_err(car, obj)         # 物体の方（ほぼラインの方）を向く
                     if abs(fe) <= FACE_TOL:
                         stop()
                         lf.reset()
                         phase = "LINE"
-                        msg = "ラインの方を向いた → ライントレース開始"
+                        msg = "物体の方を向いた → ライントレース開始"
                     else:
                         turn_step(fe)
-                        msg = f"ラインの方へ回転 ずれ{fe:+.0f}°"
+                        msg = f"物体の方へ回転 ずれ{fe:+.0f}°"
 
                 elif phase == "LINE":
                     rest = grab_rest(car, obj)
@@ -1306,6 +1391,7 @@ def back_test():
     """後退だけを試す（カメラ必要）。ラインの方を向けて置いてから実行する"""
     car_receiver.start()
     time.sleep(1)
+    detect_field()
     print(f"{LINE_TEST_TIME}秒 真っすぐ後退します")
     back_straight(LINE_TEST_TIME)
 
@@ -1326,9 +1412,30 @@ def servo_check():
                 print("o / c / 数字 / q を入力")
 
 
+def field_check():
+    """自陣の向きの判定だけを確かめる（モーターは動かさない）。
+    表示された「相手側（前）／自陣側（後ろ）」が実際と合っているか見る"""
+    car_receiver.start()
+    detect_field()
+    print("この向きで合っているか確かめる（違うなら FIELD を \"top\" / \"bottom\" に固定する）。Ctrl+C で終了")
+    while True:
+        car, objs = sense()
+        if car is None:
+            print("車が見えません（board_vision.py・マーカーを確認）")
+        else:
+            print(f"車 ({car['x']},{car['y']}) 向き {car['angle']:.0f}°  "
+                  f"ラインの方 {FACE_LINE_ANGLE}°  ずれ {face_err(car):+.0f}°")
+            for o in objs.values():
+                r = (o["y"] - car["y"]) * OPP       # + なら車より相手側
+                print(f"  {o['id']}: ({o['x']},{o['y']}) {'相手側（前）' if r > 0 else '自陣側（後ろ）'} "
+                      f"{abs(r):.0f}px  向きのずれ {aim(car, o['x'], o['y'])[1]:+.0f}°")
+        time.sleep(0.5)
+
+
 def watch_check():
     """引かれた判定の確認（モーターは動かさない）。ブロックを手で動かして「★ 狙う」になるか見る"""
     car_receiver.start()
+    detect_field()
     print(f"ブロックを相手側へ {PULLED_DIST}px 以上動かすと「★ 狙う」になるはず。Ctrl+C で終了")
     while True:
         _, objs = sense()
@@ -1346,7 +1453,7 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "auto"
     try:
         {"auto": main, "sensor": sensor_check, "line": line_test, "back": back_test,
-         "watch": watch_check, "servo": servo_check}[mode]()
+         "watch": watch_check, "servo": servo_check, "field": field_check}[mode]()
     except KeyboardInterrupt:
         print("\n中断されました。")
     finally:
