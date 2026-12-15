@@ -121,7 +121,7 @@ FRONT_REACH = max(FRONT_OFFSET, TIP_LEN)   # 前に一番出ている所（爪�
 SERVO_PIN = "P0"
 SERVO_RANGE = 360       # サーボが回れる角度の幅[度]。servo_test.py の画面の「回れる角度の幅」と必ず同じにする
                         # （角度の数え方を servo_test.py と同じにするため。180 だと +90° より先へ回せない）
-SERVO_MIN, SERVO_MAX = 0, 80   # サーボを動かしてよい範囲[度]（servo_test.py の角度）。どの命令でもこの外へは回さない
+SERVO_MIN, SERVO_MAX = -90, 90   # サーボを動かしてよい範囲[度]（servo_test.py の角度）。どの命令でもこの外へは回さない
 SERVO_OPEN = 0          # はなす（腕が直立する）角度[度]
 SERVO_CLOSE = 80        # つかむ（腕を下ろす）角度[度]
 #   ※ 直立と下ろすが逆なら、SERVO_OPEN と SERVO_CLOSE を入れ替える（python3 main_haku.py servo で確かめる）
