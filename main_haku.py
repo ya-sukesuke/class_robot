@@ -245,7 +245,7 @@ def servo_to(a):
     # servo.angle() は ±90° までしか受け付けないので、servo_test.py と同じ計算でパルス幅[µs] に直して送る
     #   500〜2500µs を SERVO_RANGE の幅に割り当てる（0° = 真ん中の 1500µs）
     us = max(500, min(2500, 1500 + a / (SERVO_RANGE / 2) * 1000))
-    servo.pulse_width_percent(us / 20000 * 100)     # 50Hz = 1周期 20000µs
+    servo.angle((us - 1500) / 1000 * 90)            # servo.angle は −90〜90° → 500〜2500µs（pulse_width_percent だと動かない角度があった）
 
 
 def servo_off():
