@@ -76,6 +76,7 @@ _smin, _smax = main_haku_limits((0, 90))
 SAVE_KEYS = ("pin", "speed", "open", "close", "min", "max", "range", "smin", "smax")
 state = {
     "smin": _smin, "smax": _smax,     # main_haku の SERVO_MIN, SERVO_MAX（はなす⇄つかむ テストもこの中だけで動かす）
+    "save_err": "",         # 保存できなかったときの理由（画面に出す）
     "pin": PIN, "speed": SPEED, "min": LIMIT_MIN, "max": LIMIT_MAX, "range": SERVO_RANGE,
     "open": main_haku_value("SERVO_OPEN", 0), "close": main_haku_value("SERVO_CLOSE", 90),
     "target": None, "angle": None, "on": False, "real": REAL, "busy": "",
@@ -93,7 +94,15 @@ servo = None
 
 
 def save():
-    json.dump({k: state[k] for k in SAVE_KEYS}, open(SAVE, "w"), indent=1)
+    """決めた値を servo_test.json に保存する。保存できなければ理由を画面に出す
+    （前に sudo で起動したことがあると、ファイルが root のものになって書き込めないことがある）"""
+    try:
+        with open(SAVE, "w") as f:
+            json.dump({k: state[k] for k in SAVE_KEYS}, f, indent=1)
+        state["save_err"] = ""
+    except OSError as e:
+        state["save_err"] = f"{SAVE} に保存できません（{e}）。sudo rm {SAVE} で消してから起動し直す"
+        print(state["save_err"])
 
 
 def open_servo(pin):
@@ -265,6 +274,7 @@ svg{width:100%;height:auto;display:block}
     <div class=big><span class=v id=ang>-</span><span class=u>°</span>
       <span class=u id=us></span><span class=u id=busy></span></div>
     <div id=over class=banner hidden></div>
+    <div id=serr class=banner hidden></div>
     <input type=range id=sl min=-90 max=90 step=1>
     <div class=ticks><span id=tmin>-90°</span><span>0°</span><span id=tmax>90°</span></div>
     <div class=row style="margin-top:10px">
@@ -300,7 +310,8 @@ svg{width:100%;height:auto;display:block}
     <div class=row style="margin-top:10px">動かしてよい範囲（SERVO_MIN〜SERVO_MAX）
       <input type=number id=smn step=1 min=-360 max=360> 〜 <input type=number id=smx step=1 min=-360 max=360> °</div>
     <div class=row style="margin-top:6px"><button onclick="fitS()">はなす〜つかむ に合わせる</button></div>
-    <p class=hint>テストも main_haku も、この範囲の外へは回さない（はなす・つかむ がこの外なら端で止まる）</p>
+    <p class=hint id=sres></p>
+    <p class=hint>数字を入れたら Enter か、欄の外をクリックで反映。テストも main_haku も、この範囲の外へは回さない</p>
     <div class=row style="margin-top:10px">
       <button class=primary onclick="fetch('/toggle')">はなす⇄つかむ テスト（3回）</button>
     </div>
@@ -348,8 +359,15 @@ $('sp').oninput = () => { $('spv').textContent = $('sp').value + ' °/秒'; fetc
 function lim(a, b) { fetch(`/limits?min=${a}&max=${b}`).then(poll); }
 $('rng').onchange = () => fetch('/range?v=' + $('rng').value).then(poll);
 $('pin').onchange = () => fetch('/pin?p=' + $('pin').value).then(poll);
-$('smn').onchange = $('smx').onchange = () => fetch(`/slimits?min=${$('smn').value}&max=${$('smx').value}`).then(poll);
-function fitS() { fetch(`/slimits?min=${S.open}&max=${S.close}`).then(poll); }
+function setS(lo, hi) {
+  if (lo === '' || hi === '') { $('sres').textContent = '数字を入れてください'; return; }
+  fetch(`/slimits?min=${lo}&max=${hi}`).then(r => r.text())
+    .then(t => { $('sres').textContent = t; poll(); })
+    .catch(e => { $('sres').textContent = 'ラズパイに届きませんでした: ' + e; });
+}
+$('smn').onchange = $('smx').onchange = () => setS($('smn').value, $('smx').value);
+$('smn').onkeydown = $('smx').onkeydown = e => { if (e.key == 'Enter') e.target.blur(); };
+function fitS() { setS(S.open, S.close); }
 $('mn').onchange = $('mx').onchange = () => fetch(`/limits?min=${$('mn').value}&max=${$('mx').value}`).then(poll);
 function arc(a, color) {   // 角度 a の位置に印
   const x = 150 + 108 * Math.sin(a * Math.PI / 180), y = 150 - 108 * Math.cos(a * Math.PI / 180);
@@ -370,6 +388,7 @@ function poll() {
     if (document.activeElement != $('sp')) { $('sp').value = s.speed; $('spv').textContent = s.speed + ' °/秒'; }
     if (document.activeElement != $('mn')) $('mn').value = s.min;
     if (document.activeElement != $('mx')) $('mx').value = s.max;
+    $('serr').hidden = !s.save_err; $('serr').textContent = s.save_err || '';
     if (document.activeElement != $('smn')) $('smn').value = s.smin;
     if (document.activeElement != $('smx')) $('smx').value = s.smax;
     $('pin').value = s.pin;
@@ -423,6 +442,8 @@ class Handler(BaseHTTPRequestHandler):
                 lo, hi = sorted((max(-ABS_LIMIT, float(q["min"])), min(ABS_LIMIT, float(q["max"]))))
                 state["smin"], state["smax"] = _num(lo), _num(hi)
                 save()
+                print(f"SERVO_MIN, SERVO_MAX = {state['smin']}, {state['smax']}")
+                return self.reply(f"SERVO_MIN〜SERVO_MAX を {state['smin']}〜{state['smax']}° にしました")
             elif p == "/speed":
                 state["speed"] = max(0, float(q["v"]))
                 save()
