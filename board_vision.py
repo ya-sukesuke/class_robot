@@ -7,6 +7,8 @@ board_vision.py - 天井Webカメラで盤面を認識（ノートPCで実行）
   - 色の濃い領域（彩度が高い所）を物体として拾う
     （黒い盤・白線・ロープは彩度がほぼ0なので自動で除外される）
   - 物体を1個ずつクリックして「色」と「名前」を登録 → 以後その名前で追跡
+    （ライトで色が変わって見えた物体は「形」（大きさ・細長さ・四角らしさ）でも探すので、
+      黄色が黄色に見えなくなっても名前を付けられる）
   - 車に貼った ArUcoマーカー（または QRコード）で車の位置と向きを検出
   - 結果を UDP でラズパイ（car_receiver.py）へ送信
 
@@ -50,6 +52,20 @@ MAX_OBJECTS = 7               # 登録できる物体の数。登録した物体
 TRACK_DIST = 100              # 登録物体の最後の位置からこの距離[px]より遠い色領域には、その名前を付けない
                               # （物体が車の陰に隠れたとき、遠くの別の物に名前が移るのを防ぐ）
 SELECT_DIST = 40              # 未登録の物体を選択中、この距離[px]以内に動いたものは同じ物体として選択し続ける
+
+# --- 形で見分ける（ライトの当たり方で色が変わって見えても追えるように）---
+SHAPE_MATCH = True            # True: 色が違って見えた物体も、形が似ていれば登録した名前を付ける
+SHAPE_TOL = 0.5               # 形の違いがこれ以下なら「同じ形」とみなす
+                              # （0 = そっくり。大きくすると別の物にも名前が付いてしまう）
+SHAPE_RGB_TOL = 0.22          # ただし色がこれ以上違うものには名前を付けない
+                              # （0.1 = 少し違う / 0.2 = 黄↔橙くらい / 0.4 = 全然違う色）
+SHAPE_LEARN = 0.2             # 色で見つかったとき、覚えている形をこの割合だけ今の形に近づける（0 で覚え直さない）
+RESCUE_MISSING = True         # True: 見えなくなった登録物体を、色の濃さの条件をゆるめて
+                              # 「最後に見えた位置のまわり」だけで探し直す
+                              # （強いライトが当たると色がうすく写り、ふつうのマスクから外れてしまうため）
+RESCUE_CHROMA = 0.5           # ゆるめる割合（0.5 なら chroma_min の半分の濃さでも拾う）
+RESCUE_DIST = 60              # 色を無視して「形」だけで探すときに、最後に見えた位置から探す距離[px]
+                              # （色が全然違って見えた物体・マスクから外れた物体の探し直しに使う）
 PORT = 8000
 CONF = "board_config.json"    # 四隅・登録物体の保存先
 CAM_FILE = "camera.json"      # 最後に開いたカメラの番号の保存先（Git で管理しないので pull で消えない）
@@ -127,57 +143,187 @@ def order(pts):
     return np.array([pts[s.argmin()], pts[d.argmin()],
                      pts[s.argmax()], pts[d.argmax()]], np.float32)
 
+def rgb_diff(a, b):
+    """色の違い（0 = 同じ色）。明るさの影響を減らすため r:g:b の比率で比べる"""
+    v = np.array(a, float); v = v / (v.sum() + 1e-6)
+    w = np.array(b, float); w = w / (w.sum() + 1e-6)
+    return float(np.linalg.norm(v - w))
+
 def classify(rgb):
-    """平均RGBを一番近いお手本の色に分類。明るさの影響を減らすため r:g:b の比率で比べる。
+    """平均RGBを一番近いお手本の色に分類。
     お手本 = 初期の5色 + 登録した各物体の実測色"""
     refs = list(cfg["colors"].items()) + [(o["color"], o["rgb"]) for o in cfg["objects"]]
-    v = np.array(rgb, float); v = v / (v.sum() + 1e-6)
     best, bd = None, 1e9
     for name, ref in refs:
-        r = np.array(ref, float); r = r / (r.sum() + 1e-6)
-        d = np.linalg.norm(v - r)
+        d = rgb_diff(rgb, ref)
         if d < bd:
             best, bd = name, d
     return best
 
+def shape_of(cnt):
+    """輪郭の「形」を3つの数字にする（物体が回っても変わらないものを選んである）
+      area   : 面積[px]
+      aspect : 長辺 ÷ 短辺（細長さ。正方形・円なら 1）
+      fill   : 面積 ÷ それを囲む長方形の面積（四角なら約1.0 / 円なら約0.79）"""
+    area = float(cv2.contourArea(cnt))
+    (_, _), (w, h), _ = cv2.minAreaRect(cnt)
+    long_, short = max(w, h), max(min(w, h), 1.0)
+    return {"area": area, "aspect": long_ / short, "fill": area / max(long_ * short, 1.0)}
+
+def shape_diff(a, b):
+    """形の違い（0 = そっくり / SHAPE_TOL より大きければ別の形とみなす）。
+    面積と細長さは「何倍ちがうか」で比べる（カメラの高さや写り方が変わっても使えるように）"""
+    if not a or not b:
+        return 9.9
+    def times(x, y):                 # 1.0倍 → 0, 1.5倍 → 0.5, 2倍 → 1.0
+        x, y = max(float(x), 1e-6), max(float(y), 1e-6)
+        return max(x / y, y / x) - 1.0
+    return (0.5 * times(a["area"], b["area"])
+            + 1.0 * times(a["aspect"], b["aspect"])
+            + 1.0 * abs(a["fill"] - b["fill"]))
+
+def blend_shape(old, new, k=SHAPE_LEARN):
+    """覚えている形を、今見えている形に少しだけ近づける（影やライトで毎回少し変わるため）"""
+    if not old:
+        return dict(new)
+    return {key: old[key] * (1 - k) + new[key] * k for key in new}
+
+def sort_dets(dets, names):
+    """画面の並びをそろえる：登録済みは登録順、未登録は左から"""
+    dets.sort(key=lambda d: (0, names.index(d["id"]), 0) if d["registered"] else (1, d["x"], d["y"]))
+
 class Tracker:
-    """登録した物体（名前つき）を、同じ色の中で一番近いものに対応づけて追跡する
+    """登録した物体（名前つき）を追跡する。対応づけは2段階
+      1段目: 色が同じで、最後に見えた位置に一番近いもの（いちばん確かな手がかり）
+      2段目: 色で見つからなかった物体を「形」で探す（ライトで色が変わって見えたとき用）
     未登録の物体には名前を付けない（id=None。画面に表示するだけで、ラズパイには送らない）"""
     def __init__(self):
         self.pos = {}          # 登録物体の最後に見えた位置  name -> (x, y)
+        self.shape = {}        # 登録物体の形（色で見つかるたびに少しずつ覚え直す）  name -> shape
+
+    def obj(self, name):
+        """名前から登録情報を取り出す"""
+        return next((o for o in cfg["objects"] if o["name"] == name), None)
+
+    def last(self, o):
+        """その物体が最後に見えた位置（まだ見えていなければ登録したときの位置）"""
+        return self.pos.get(o["name"], (o["x"], o["y"]))
+
+    def ref_shape(self, o):
+        """覚えている形（無ければ登録したときの形。古い設定には形が無いので None になる）"""
+        return self.shape.get(o["name"]) or o.get("shape")
+
+    def take(self, d, o, by):
+        """検出した領域 d に、登録物体 o の名前を付けて位置（と形）を覚える"""
+        d["id"], d["registered"], d["by"] = o["name"], True, by
+        self.pos[o["name"]] = (d["x"], d["y"])
+        if by == "色" and d.get("shape") and SHAPE_LEARN > 0:
+            self.shape[o["name"]] = blend_shape(self.ref_shape(o), d["shape"])
 
     def update(self, dets):
+        for d in dets:
+            d["id"], d["registered"], d["by"] = None, False, ""
+        used_d, seen = set(), set()
+
+        # --- 1段目: 色が同じで、最後の位置に近いもの ---
         pairs = []
         for i, d in enumerate(dets):
-            d["id"], d["registered"] = None, False
             for o in cfg["objects"]:
                 if o["color"] == d["color"]:
-                    px, py = self.pos.get(o["name"], (o["x"], o["y"]))
+                    px, py = self.last(o)
                     dist = np.hypot(d["x"] - px, d["y"] - py)
                     if dist <= TRACK_DIST:          # 遠すぎるものは同じ物体とみなさない（無視する）
                         pairs.append((dist, i, o["name"]))
-        # 近い順に 1対1 で確定
-        used_d, seen = set(), set()
-        for _, i, name in sorted(pairs):
+        for _, i, name in sorted(pairs):            # 近い順に 1対1 で確定
             if i in used_d or name in seen:
                 continue
             used_d.add(i); seen.add(name)
-            dets[i]["id"], dets[i]["registered"] = name, True
-            self.pos[name] = (dets[i]["x"], dets[i]["y"])
+            self.take(dets[i], self.obj(name), "色")
+
+        # --- 2段目・3段目: 色で見つからなかった物体を「形」で探す ---
+        #   2段目「形」        … 色が少し違って見えた（黄↔橙など）→ TRACK_DIST まで探す
+        #   3段目「形(色ちがい)」… 色が全然違って見えた（白っぽく写った）→ すぐ近く（RESCUE_DIST）だけ探す
+        for by, rgb_tol, max_dist in (("形", SHAPE_RGB_TOL, TRACK_DIST), ("形(色ちがい)", 9.9, RESCUE_DIST)):
+            if not SHAPE_MATCH:
+                break
+            cands = []
+            for i, d in enumerate(dets):
+                if i in used_d:
+                    continue
+                for o in cfg["objects"]:
+                    if o["name"] in seen:
+                        continue
+                    sd = shape_diff(d.get("shape"), self.ref_shape(o))
+                    cd = rgb_diff(d["rgb"], o["rgb"])       # 登録したときの実測色と比べる
+                    px, py = self.last(o)
+                    dist = np.hypot(d["x"] - px, d["y"] - py)
+                    if sd <= SHAPE_TOL and cd <= rgb_tol and dist <= max_dist:
+                        cands.append((sd + min(cd, 1.0) + dist / max(max_dist, 1), i, o["name"]))
+            for _, i, name in sorted(cands):        # 形・色・距離を合わせて、よく似ている順に確定
+                if i in used_d or name in seen:
+                    continue
+                used_d.add(i); seen.add(name)
+                self.take(dets[i], self.obj(name), by)
 
         names = [o["name"] for o in cfg["objects"]]
         missing = [n for n in names if n not in seen]
-        # 登録済みは登録順、未登録は左から
-        dets.sort(key=lambda d: (0, names.index(d["id"]), 0) if d["registered"] else (1, d["x"], d["y"]))
+        sort_dets(dets, names)
         return dets, missing
 
     def forget(self, name=None):
         if name is None:
-            self.pos.clear()
+            self.pos.clear(); self.shape.clear()
         else:
-            self.pos.pop(name, None)
+            self.pos.pop(name, None); self.shape.pop(name, None)
 
 tracker = Tracker()
+
+def rescue_missing(missing, chroma, blur, dets, ign_car):
+    """見えなくなった登録物体を、色の濃さの条件をゆるめて「最後に見えた位置のまわり」だけで探し直す。
+    形が似ていればその名前を付ける（強いライトで色がうすく写り、ふつうのマスクから外れた物体を拾い直す）"""
+    if not (RESCUE_MISSING and missing):
+        return []
+    lo = max(8, int(cfg["chroma_min"] * RESCUE_CHROMA))
+    m = ((chroma > lo) * 255).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cands = []
+    for c in cnts:
+        if cv2.contourArea(c) < MIN_AREA:
+            continue
+        mm = cv2.moments(c)
+        if mm["m00"] == 0:
+            continue
+        cx, cy = int(mm["m10"] / mm["m00"]), int(mm["m01"] / mm["m00"])
+        if on_car(ign_car, cx, cy) or not on_board(cx, cy):
+            continue
+        if any(np.hypot(d["x"] - cx, d["y"] - cy) < 20 for d in dets):
+            continue                        # ふつうのマスクでもう拾っている物体
+        cands.append({"cnt": c, "x": cx, "y": cy, "shape": shape_of(c)})
+    found = []
+    for name in missing:
+        o = tracker.obj(name)
+        if o is None:
+            continue
+        px, py = tracker.last(o)
+        best, bd = None, 1e9
+        for cd in cands:
+            if np.hypot(cd["x"] - px, cd["y"] - py) > RESCUE_DIST:
+                continue                    # 最後に見えた所から遠いものは別の物
+            sd = shape_diff(cd["shape"], tracker.ref_shape(o))
+            if sd <= SHAPE_TOL and sd < bd:
+                best, bd = cd, sd
+        if best is None:
+            continue
+        cands.remove(best)
+        inner = np.zeros(m.shape, np.uint8)
+        cv2.drawContours(inner, [best["cnt"]], -1, 255, -1)
+        bb, gg, rr = cv2.mean(blur, inner)[:3]
+        d = {"color": o["color"], "x": best["x"], "y": best["y"], "crossed": best["y"] > LINE_Y,
+             "rgb": [int(rr), int(gg), int(bb)], "_cnt": best["cnt"], "shape": best["shape"]}
+        tracker.take(d, o, "形(うすい色)")
+        found.append(d)
+    return found
 
 def _find_aruco(gray):
     """ID が ARUCO_ID の ArUcoマーカーの4隅を探す（等倍→2倍に拡大）。戻り値: (4隅, ID) または None"""
@@ -561,11 +707,18 @@ def loop():
                     bb, gg, rr = cv2.mean(blur, inner & mask)[:3]
                     rgb = [int(rr), int(gg), int(bb)]
                     dets.append({"color": classify(rgb), "x": cx, "y": cy,
-                                 "crossed": cy > LINE_Y, "rgb": rgb, "_cnt": c})
+                                 "crossed": cy > LINE_Y, "rgb": rgb, "_cnt": c,
+                                 "shape": shape_of(c)})
 
-                # --- 登録した名前を付ける ---
+                # --- 登録した名前を付ける（色 → 形 の順。それでも見つからなければ探し直す）---
                 with tlock:
                     dets, missing = tracker.update(dets)
+                    extra = rescue_missing(missing, chroma, blur, dets, ign_car)
+                    if extra:
+                        dets += extra
+                        got = {d["id"] for d in extra}
+                        missing = [n for n in missing if n not in got]
+                        sort_dets(dets, [o["name"] for o in cfg["objects"]])
                 out["missing"] = missing
                 sel = follow_selected(dets)
                 for d in dets:
@@ -573,16 +726,21 @@ def loop():
                     cx, cy = d["x"], d["y"]
                     col = BGR_DRAW.get(d["color"], (255, 255, 255))
                     if d["registered"]:                      # 登録済み：色の太枠＋名前
+                        by = d.get("by", "色")
                         cv2.drawContours(vis, [c], -1, col, 2, cv2.LINE_AA)
-                        put_label(vis, d["id"] + (" !" if d["crossed"] else ""), (cx + 8, cy - 6), bg=col,
+                        put_label(vis, d["id"] + ("" if by == "色" else "~") + (" !" if d["crossed"] else ""),
+                                  (cx + 8, cy - 6), bg=col,
                                   fg=(0, 0, 0) if d["color"] in ("yellow", "orange") else (255, 255, 255))
+                        if by != "色":                       # 形で見つけた（色が変わって見えた）
+                            put_label(vis, by, (cx + 8, cy + 12), bg=(60, 60, 60), scale=0.4)
                     else:                                    # 未登録：細い灰色の枠だけ（送信しない）
                         cv2.drawContours(vis, [c], -1, (170, 170, 170), 1, cv2.LINE_AA)
                         put_label(vis, "?", (cx + 8, cy - 6), fg=(220, 220, 220), scale=0.45)
                     cv2.circle(vis, (cx, cy), 3, (255, 255, 255), -1, cv2.LINE_AA)
                     if d["registered"]:
-                        out["objects"].append({k: d[k] for k in
-                                               ("id", "color", "x", "y", "crossed", "registered", "rgb")})
+                        out["objects"].append(dict({k: d[k] for k in
+                                                   ("id", "color", "x", "y", "crossed", "registered", "rgb")},
+                                                   by=d.get("by", "色")))
                     else:
                         out["unregistered"].append({k: d[k] for k in ("color", "x", "y")})
                 if sel is not None:
@@ -685,11 +843,15 @@ def _register(hit, color, name):
     for o in cfg["objects"]:
         if o not in objs:
             tracker.forget(o["name"])
-    objs.append({"name": name, "color": color, "rgb": hit["rgb"], "x": hit["x"], "y": hit["y"]})
+    objs.append({"name": name, "color": color, "rgb": hit["rgb"], "x": hit["x"], "y": hit["y"],
+                 "shape": hit.get("shape")})
     cfg["objects"] = objs
     tracker.pos[name] = (hit["x"], hit["y"])
+    tracker.shape[name] = dict(hit["shape"]) if hit.get("shape") else None
     save()
-    print(f"登録: {name} = {color}  RGB={hit['rgb']}  位置=({hit['x']},{hit['y']})")
+    sh = hit.get("shape")
+    print(f"登録: {name} = {color}  RGB={hit['rgb']}  位置=({hit['x']},{hit['y']})"
+          + (f"  形=面積{sh['area']:.0f}px 細長さ{sh['aspect']:.2f} 四角らしさ{sh['fill']:.2f}" if sh else ""))
 
 PAGE = r"""<!doctype html><html lang=ja><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
@@ -1077,10 +1239,14 @@ function renderDets() {
 function renderTable() {
   if (!regObjs.length) { $('tbl').innerHTML = '<div class=empty>まだありません。上で物体を登録してください</div>'; return; }
   const miss = new Set(lastJ ? lastJ.missing : []);
-  $('tbl').innerHTML = '<table><tr><th>名前</th><th>色</th><th>実測色</th><th>位置</th><th></th></tr>' +
-    regObjs.map(o => `<tr><td><b>${o.name}</b>${miss.has(o.name) ? ' <span class=miss>見えない</span>' : ''}</td>
+  const by = {};
+  if (lastJ) lastJ.objects.forEach(o => { by[o.id] = o.by; });
+  $('tbl').innerHTML = '<table><tr><th>名前</th><th>色</th><th>実測色</th><th>形(面積/細長さ)</th><th>位置</th><th></th></tr>' +
+    regObjs.map(o => `<tr><td><b>${o.name}</b>${miss.has(o.name) ? ' <span class=miss>見えない</span>'
+        : (by[o.name] && by[o.name] != '色' ? ` <span class=miss>${by[o.name]}で一致</span>` : '')}</td>
       <td><span class=sw style="background:${COLORS[o.color]}"></span> ${o.color}</td>
       <td><span class=sw style="background:rgb(${o.rgb})"></span></td>
+      <td class=mono>${o.shape ? Math.round(o.shape.area) + ' / ' + o.shape.aspect.toFixed(2) : '-'}</td>
       <td class=mono>(${o.x}, ${o.y})</td>
       <td style="text-align:right"><button class="small danger" onclick="del('${o.name}')">削除</button></td></tr>`).join('') +
     '</table>';
@@ -1122,7 +1288,7 @@ function poll() {
     pill('d_obj', 'p_obj', n + m == 0 ? '' : m ? 'warn' : 'ok', m ? `${n}（見えない ${m}）` : `${n}`);
     // 選択中の未登録物体の位置を更新
     if (sel && !sel.registered && j.selected && !j.selected.registered) { sel.x = j.selected.x; sel.y = j.selected.y; renderSel(); }
-    const key = JSON.stringify([j.corners, j.objects.map(o => o.id + o.color), j.unregistered.map(o => o.color + Math.round(o.x / 20)), j.selected && [j.selected.x, j.selected.y], j.missing]);
+    const key = JSON.stringify([j.corners, j.objects.map(o => o.id + o.color + o.by), j.unregistered.map(o => o.color + Math.round(o.x / 20)), j.selected && [j.selected.x, j.selected.y], j.missing]);
     if (key != poll.key) { poll.key = key; renderDets(); renderTable(); }
     renderGuide();
     if (serverDown) {      // サーバーが戻った → 映像をつなぎ直す
