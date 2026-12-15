@@ -203,10 +203,27 @@ class World:
             p2 = (int((b["x"] + b["w"] / 2) * s), int((b["y"] + b["h"] / 2) * s))
             cv2.rectangle(img, p1, p2, bgr, -1)
         x, y, ang = self.pose() if not annotate else (self.x, self.y, self.ang)
+        self.draw_body(img, s, x, y, ang)
         self.draw_marker(img, s, x, y, ang)
         if annotate:
             self.annotate(img, s)
         return img
+
+    def draw_body(self, img, s, x, y, ang):
+        """車の本体と爪（灰色。彩度が無いので物体としては拾われない）"""
+        a = math.radians(ang)
+        c, sn = math.cos(a), math.sin(a)
+        px, py = x * s, y * s
+        L, Wd = cm(CAR_L_CM) * s / 2, cm(CAR_W_CM) * s / 2
+        pts = [(px + dx * c - dy * sn, py + dx * sn + dy * c)
+               for dx, dy in ((L, Wd), (L, -Wd), (-L, -Wd), (-L, Wd))]
+        cv2.fillPoly(img, [np.int32(pts)], (58, 58, 58))
+        cv2.polylines(img, [np.int32(pts)], True, (95, 95, 95), max(1, s // 2), cv2.LINE_AA)
+        cx, cy = px + cm(ARM_CM) * s * c, py + cm(ARM_CM) * s * sn
+        cv2.line(img, (int(px), int(py)), (int(cx), int(cy)), (95, 95, 95), max(2, s), cv2.LINE_AA)
+        g = cm(3) * s
+        cv2.line(img, (int(cx - g * sn), int(cy + g * c)), (int(cx + g * sn), int(cy - g * c)),
+                 (140, 200, 140) if self.gripping() else (95, 95, 95), max(2, s), cv2.LINE_AA)
 
     def draw_marker(self, img, s, x, y, ang):
         """車の ArUcoマーカー（白い余白つき）を、進行方向に合わせて回して貼る"""
@@ -348,90 +365,138 @@ def motor_watch(base, mh):
 
 # ---------------- 操作画面 ----------------
 PAGE = r"""<!doctype html><html lang=ja><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><title>ロボット シミュレータ</title>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>ロボット綱引き シミュレータ</title>
 <style>
-:root{--bg:#f4f5f7;--card:#fff;--fg:#1d2330;--sub:#6b7385;--line:#e3e6ec;--accent:#2f6fed}
-@media (prefers-color-scheme:dark){:root{--bg:#14161b;--card:#1d2027;--fg:#e7e9ee;--sub:#9198a8;--line:#2d313b}}
+:root{--bg:#f4f5f7;--card:#fff;--fg:#1d2330;--sub:#6b7385;--line:#e3e6ec;--accent:#2f6fed;
+  --ok:#1f9d55;--ng:#d64545;--warn:#c98a00;--shadow:0 1px 2px rgba(0,0,0,.05),0 2px 8px rgba(0,0,0,.04)}
+@media (prefers-color-scheme:dark){:root{--bg:#14161b;--card:#1d2027;--fg:#e7e9ee;--sub:#9198a8;--line:#2d313b;
+  --shadow:0 1px 2px rgba(0,0,0,.3)}}
 *{box-sizing:border-box}
-body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"Hiragino Sans",sans-serif}
-h1{font-size:17px;margin:0 0 12px}
-.wrap{display:grid;grid-template-columns:minmax(380px,1fr) 330px;gap:14px;align-items:start}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:12px}
-.card h2{font-size:13px;color:var(--sub);margin:0 0 8px;font-weight:600}
-img{width:100%;border-radius:8px;display:block;background:#000}
-button{font:inherit;padding:6px 11px;border:1px solid var(--line);border-radius:7px;background:var(--card);
-  color:var(--fg);cursor:pointer;margin:2px 2px 2px 0}
+body{margin:0;padding:14px 16px 28px;background:var(--bg);color:var(--fg);
+  font:14px/1.6 -apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",sans-serif}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+h1{font-size:17px;margin:0}
+.badge{font-size:12px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--sub)}
+.badge.on{background:var(--ok);border-color:var(--ok);color:#fff}
+.badge.flip{background:var(--warn);border-color:var(--warn);color:#fff}
+.wrap{display:grid;grid-template-columns:minmax(520px,1fr) 320px;gap:14px;align-items:start}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:14px;
+  box-shadow:var(--shadow)}
+.card h2{font-size:12px;letter-spacing:.04em;color:var(--sub);margin:0 0 8px;font-weight:600}
+.card h2 small{font-weight:400;letter-spacing:0}
+img{width:100%;border-radius:8px;display:block;background:#0c0d10}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+button{font:inherit;padding:7px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);
+  color:var(--fg);cursor:pointer;margin:0 4px 6px 0}
 button:hover{border-color:var(--accent);color:var(--accent)}
 button.go{background:var(--accent);color:#fff;border-color:var(--accent)}
+button.go:hover{opacity:.88;color:#fff}
+button.sm{padding:4px 9px;font-size:13px}
 table{width:100%;border-collapse:collapse;font-size:13px}
-td{padding:2px 4px;border-bottom:1px solid var(--line)}
-td:first-child{color:var(--sub);white-space:nowrap}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-input[type=range]{width:100%}
-.note{color:var(--sub);font-size:12px}
+th{text-align:left;font-weight:600;color:var(--sub);font-size:11px;padding:0 4px 3px}
+td{padding:3px 4px;border-top:1px solid var(--line);vertical-align:top}
+td.k{color:var(--sub);white-space:nowrap;width:40%}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.note{color:var(--sub);font-size:12px;margin-top:6px}
+.row{display:flex;align-items:center;gap:8px}
+input[type=range]{flex:1}
+.sw{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+.tag{font-size:11px;padding:1px 6px;border-radius:999px;background:var(--line);color:var(--sub)}
+.tag.shape{background:var(--warn);color:#fff}
+.tag.miss{background:var(--ng);color:#fff}
 a{color:var(--accent)}
-.big{font-size:15px;font-weight:600}
 </style>
-<h1>ロボット綱引き シミュレータ　<span class=note>認識の画面 → <a href="http://localhost:8000" target=_blank>http://localhost:8000</a></span></h1>
+<header>
+  <h1>ロボット綱引き シミュレータ</h1>
+  <span class=badge id=b_field>-</span>
+  <span class=badge id=b_run>-</span>
+  <span class=badge id=b_side>-</span>
+  <span class=note>認識の画面（いつもの board_vision）→ <a href="http://localhost:8000" target=_blank>localhost:8000</a></span>
+</header>
 <div class=wrap>
 <div>
-  <div class=card><h2>本当の世界（上が自陣の奥 / 下が相手との仕切り）</h2><img id=truth></div>
-  <div class=card><h2>カメラに写っている絵（board_vision.py に渡しているもの）</h2><img id=cam></div>
+  <div class=card><h2>シミュレータの世界 <small>上=自陣の奥 / 下=相手との仕切り。矢印=車の向き、丸=爪、点=ラインセンサ（白/赤）</small></h2>
+    <img id=truth src="/stream/truth"></div>
+  <div class=two>
+    <div class=card><h2>カメラに写っている絵 <small>board_vision に渡しているもの</small></h2>
+      <img src="/stream/cam"></div>
+    <div class=card><h2>board_vision が認識した結果</h2>
+      <img id=vis src="http://localhost:8000/stream/board"></div>
+  </div>
 </div>
 <div>
-  <div class=card><h2>じょうたい</h2>
-    <table>
-      <tr><td>車</td><td class=mono id=s_car>-</td></tr>
-      <tr><td>モーター</td><td class=mono id=s_mot>-</td></tr>
-      <tr><td>サーボ / つかんでいる</td><td class=mono id=s_grip>-</td></tr>
-      <tr><td>ラインセンサ</td><td class=mono id=s_line>-</td></tr>
-      <tr><td>main_haku の判定</td><td class=mono id=s_side>-</td></tr>
-      <tr><td>フィールド</td><td class=mono id=s_flip>-</td></tr>
-    </table>
-    <div id=s_msg class=note></div>
-  </div>
   <div class=card><h2>main_haku</h2>
-    <button class=go onclick="go('/start')">スタート</button>
-    <button onclick="go('/stop')">ストップ</button>
-    <button onclick="go('/reset')">物体と車を置き直す</button>
-    <div class=note>スタートすると main_haku.main() が動き出します（止めてから置き直すのがおすすめ）</div>
+    <button class=go onclick="go('/start')">▶ スタート</button>
+    <button onclick="go('/stop')">■ ストップ</button>
+    <button onclick="go('/reset')">置き直す</button>
+    <div class=note>「置き直す」は車とブロックを最初の位置に戻します（止めてからどうぞ）</div>
   </div>
-  <div class=card><h2>相手が引く（ブロックを相手側へ動かす）</h2>
+  <div class=card><h2>相手が綱を引く</h2>
     <div id=pulls></div>
-    <div class=note>PULLED_DIST(25px) 以上動くと「引かれた」と判定されます</div>
+    <div class=note>1回で 35px 相手側へ動きます。25px 以上動くと「引かれた」と判定されます</div>
   </div>
   <div class=card><h2>ライトのいたずら（黄色のブロック）</h2>
-    <div>白飛び <span class=mono id=lv>0</span>%</div>
-    <input type=range id=light min=0 max=100 value=0>
-    <div>色ずれ（オレンジ寄り） <span class=mono id=sv>0</span>%</div>
-    <input type=range id=shift min=0 max=100 value=0>
-    <div class=note>白飛び=100 で彩度が下がり、ふつうのマスクから外れます（形で探し直すか確認）。
-      色ずれ=100 で「orange」に分類されます（形で名前を付け直せるか確認）</div>
+    <div class=row><span>白飛び</span><input type=range id=light min=0 max=100 value=0>
+      <span class=mono id=lv>0</span></div>
+    <div class=row><span>色ずれ</span><input type=range id=shift min=0 max=100 value=0>
+      <span class=mono id=sv>0</span></div>
+    <div class=note>白飛び=100 → 彩度が落ちてふつうのマスクから外れる／色ずれ=100 → orange に分類される。
+      右の表の「一致」が <span class="tag shape">形</span> になれば、形で追えています</div>
   </div>
   <div class=card><h2>フィールド</h2>
-    <button onclick="go('/flip')">180度回す（反転フィールドにする）</button>
-    <div class=note>回したら「置き直す」→「スタート」で、物体の方へ進むか確認してください</div>
+    <button onclick="go('/flip')">180度回す</button>
+    <div class=note>カメラから見て盤が逆さに写る方のフィールドにします。回すと登録をやり直します
+      （少し待ってから「置き直す」→「スタート」）</div>
+  </div>
+  <div class=card><h2>車のようす</h2>
+    <table>
+      <tr><td class=k>位置 / 向き</td><td class=mono id=s_car>-</td></tr>
+      <tr><td class=k>モーター 左 / 右</td><td class=mono id=s_mot>-</td></tr>
+      <tr><td class=k>サーボ</td><td class=mono id=s_servo>-</td></tr>
+      <tr><td class=k>つかんでいる</td><td class=mono id=s_held>-</td></tr>
+      <tr><td class=k>ラインセンサ</td><td class=mono id=s_line>-</td></tr>
+    </table>
+    <div class=note id=s_msg></div>
+  </div>
+  <div class=card><h2>認識している物体</h2>
+    <table><thead><tr><th>名前</th><th>一致</th><th>座標</th></tr></thead><tbody id=objs></tbody></table>
+    <div class=note id=o_note></div>
   </div>
 </div>
 </div>
 <script>
 const $ = id => document.getElementById(id);
-function go(p) { fetch(p).then(() => setTimeout(tick, 100)); }
+const COL = {red:'#d64545',orange:'#e08a1e',yellow:'#d9b800',green:'#1f9d55',blue:'#2f6fed'};
+function go(p) { fetch(p).then(() => setTimeout(tick, 120)); }
+
 function tick() {
   fetch('/state').then(r => r.json()).then(j => {
-    $('s_car').textContent = `(${j.x}, ${j.y})  向き ${j.ang}°`;
-    $('s_mot').textContent = `左 ${j.left}%  右 ${j.right}%`;
-    $('s_grip').textContent = `${j.servo}°  ${j.held || '-'}`;
-    $('s_line').textContent = j.sensors.map(v => v ? '■' : '□').join(' ');
-    $('s_side').textContent = j.side;
-    $('s_flip').textContent = j.flip ? '180度 回って写っている' : 'ふつう';
+    $('b_field').textContent = j.flip ? 'フィールド: 180度回って写る' : 'フィールド: ふつう';
+    $('b_field').className = 'badge' + (j.flip ? ' flip' : '');
+    $('b_run').textContent = j.running ? 'main_haku 動作中' : 'main_haku 停止中';
+    $('b_run').className = 'badge' + (j.running ? ' on' : '');
+    $('b_side').textContent = j.side;
+    $('s_car').textContent = `(${j.x}, ${j.y})  ${j.ang}°`;
+    $('s_mot').textContent = `${j.left}% / ${j.right}%`;
+    $('s_servo').textContent = `${j.servo}°  ${j.servo > 40 ? '（つかむ）' : '（はなす）'}`;
+    $('s_held').textContent = j.held || '-';
+    $('s_line').textContent = j.sensors.map(v => v ? '■' : '□').join(' ') + '   (■=白線の上)';
     $('s_msg').textContent = j.msg;
     $('pulls').innerHTML = j.blocks.map(b =>
-      `<button onclick="go('/pull?name=${b.name}')">${b.name} を引く</button>` +
-      `<span class=note> y=${b.y}</span><br>`).join('');
-    const t = Date.now();
-    $('truth').src = '/truth.jpg?' + t;
-    $('cam').src = '/cam.jpg?' + t;
+      `<button class=sm onclick="go('/pull?name=${b.name}')">${b.name} を引く</button>`).join('');
+  }).catch(() => {});
+
+  fetch('/vision').then(r => r.json()).then(j => {
+    const rows = (j.objects || []).map(o => {
+      const t = o.by == '色' ? `<span class=tag>色</span>` : `<span class="tag shape">${o.by}</span>`;
+      return `<tr><td><span class=sw style="background:${COL[o.color] || '#888'}"></span>${o.id}</td>
+        <td>${t}</td><td class=mono>(${o.x}, ${o.y})</td></tr>`;
+    });
+    for (const m of (j.missing || [])) rows.push(
+      `<tr><td>${m}</td><td><span class="tag miss">見えない</span></td><td class=mono>-</td></tr>`);
+    $('objs').innerHTML = rows.join('') || '<tr><td colspan=3 class=note>まだありません</td></tr>';
+    $('o_note').textContent = j.car ? `車: (${j.car.x}, ${j.car.y}) ${j.car.angle}°`
+                                    : '車が見えていません';
   }).catch(() => {});
 }
 for (const k of ['light', 'shift']) {
@@ -440,7 +505,7 @@ for (const k of ['light', 'shift']) {
     fetch(`/set?${k}=${e.target.value}`);
   });
 }
-tick(); setInterval(tick, 300);
+tick(); setInterval(tick, 400);
 </script>
 """
 
@@ -457,11 +522,35 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def stream(self, make):
+        """画像を次々に送り続ける（<img> にそのまま入れると動画になる）"""
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=f")
+        self.end_headers()
+        try:
+            while True:
+                j = cv2.imencode(".jpg", make(), [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
+                self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
+                                 % len(j) + j + b"\r\n")
+                self.wfile.flush()
+                time.sleep(1 / 15)
+        except OSError:                 # ブラウザを閉じた・再読み込みした
+            return
+
     def do_GET(self):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         if u.path == "/":
             return self.send(PAGE.encode(), "text/html; charset=utf-8")
+        if u.path == "/stream/truth":
+            return self.stream(lambda: W.board_image(2, annotate=True))
+        if u.path == "/stream/cam":
+            return self.stream(lambda: cv2.resize(W.camera_frame(), (640, 360)))
+        if u.path == "/vision":
+            bv = sys.modules.get("board_vision")
+            r = {} if bv is None else bv.result
+            return self.send(json.dumps({k: r.get(k) for k in ("objects", "missing", "car")}).encode(),
+                             "application/json")
         if u.path == "/truth.jpg":
             img = W.board_image(2, annotate=True)
             return self.send(cv2.imencode(".jpg", img)[1].tobytes(), "image/jpeg")
@@ -512,8 +601,9 @@ def state():
     if mh is not None:
         side = (f"自陣は画像の{'上' if mh.OUR_SIDE == 'top' else '下'}側 / OPP={mh.OPP} / "
                 f"白線 y={mh.HOME_LINE_Y}")
+    run = bool(_ctrl["thread"] and _ctrl["thread"].is_alive())
     return {"x": round(W.x), "y": round(W.y), "ang": round(W.ang), "left": round(W.left),
-            "right": round(W.right), "servo": round(W.servo), "held": W.held,
+            "right": round(W.right), "servo": round(W.servo), "held": W.held, "running": run,
             "sensors": W.sensors(), "side": side, "flip": W.flip, "msg": W.msg,
             "blocks": [{"name": b["name"], "y": round(b["y"])} for b in W.blocks]}
 
