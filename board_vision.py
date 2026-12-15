@@ -16,11 +16,12 @@ board_vision.py - 天井Webカメラで盤面を認識（ノートPCで実行）
          python board_vision.py
          python board_vision.py --marker   ← 印刷用の ArUcoマーカー画像 aruco_marker.png を作る
          python board_vision.py --cam 1    ← 1番のカメラを使う（ブラウザの「カメラを切り替え」でも選べる）
-         ブラウザで http://localhost:8000 を開く
+         python board_vision.py --no-open  ← ブラウザを自動で開かない
+         起動すると http://localhost:8000 がブラウザで自動的に開く
 """
 import cv2
 import numpy as np
-import json, threading, time, os, socket, sys, traceback, base64
+import json, threading, time, os, socket, sys, traceback, base64, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -67,6 +68,7 @@ RESCUE_CHROMA = 0.5           # ゆるめる割合（0.5 なら chroma_min の�
 RESCUE_DIST = 60              # 色を無視して「形」だけで探すときに、最後に見えた位置から探す距離[px]
                               # （色が全然違って見えた物体・マスクから外れた物体の探し直しに使う）
 PORT = 8000
+OPEN_BROWSER = True           # 起動したらブラウザで画面を自動で開く（--no-open で開かない）
 CONF = "board_config.json"    # 四隅・登録物体の保存先
 CAM_FILE = "camera.json"      # 最後に開いたカメラの番号の保存先（Git で管理しないので pull で消えない）
 SNAP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "snapshots")   # 画像保存ボタンの保存先
@@ -1441,5 +1443,15 @@ if __name__ == "__main__":
         cam["id"] = int(sys.argv[sys.argv.index("--cam") + 1])
         save_cam_id(cam["id"])
     threading.Thread(target=loop, daemon=True).start()
-    print(f"ブラウザで http://localhost:{PORT} を開いてください（送信先 {PI_IP}:{PI_PORT}）")
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    url = f"http://localhost:{PORT}"
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError as e:
+        sys.exit(f"！！ ポート {PORT} を開けません: {e}\n"
+                 "   board_vision.py や sim.py がもう動いていないか確かめてください"
+                 f"（調べ方: lsof -nP -iTCP:{PORT} -sTCP:LISTEN）")
+    print(f"画面: {url} （送信先 {PI_IP}:{PI_PORT}）")
+    if OPEN_BROWSER and "--no-open" not in sys.argv:
+        # サーバを開いた後に少し待ってから開く（開いた直後だと真っ白になることがある）
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    srv.serve_forever()

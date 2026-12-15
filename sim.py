@@ -18,6 +18,7 @@ sim.py - パソコンだけで board_vision.py と main_haku.py を動かすシ�
       python3 sim.py --selftest        画面を出さずに自己チェックだけする（認識・向きの判定）
       python3 sim.py --drivetest       画面を出さずに、物体へ近づけるか確かめる（--flip と一緒にも使える）
       python3 sim.py --port 8101 --vision-port 8001    ポートが使われているとき
+      python3 sim.py --no-open         ブラウザを自動で開かない
 
     → ブラウザで  http://localhost:8100   シミュレータの操作画面（物体を引く・ライトを変える）
                   http://localhost:8000   board_vision の画面（認識の確認。いつもと同じもの）
@@ -42,6 +43,7 @@ import os
 import sys
 import threading
 import time
+import webbrowser
 import types
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -810,6 +812,7 @@ def main():
     ap.add_argument("--drivetest", action="store_true", help="画面を出さずに、物体へ近づけるか確かめる")
     ap.add_argument("--port", type=int, default=SIM_PORT, help=f"操作画面のポート（初期値 {SIM_PORT}）")
     ap.add_argument("--vision-port", type=int, default=8000, help="board_vision の画面のポート（初期値 8000）")
+    ap.add_argument("--no-open", action="store_true", help="ブラウザを自動で開かない")
     a = ap.parse_args()
     SIM_PORT = a.port
 
@@ -838,6 +841,8 @@ def main():
             control(True)
     print(f"\n  操作画面   http://localhost:{SIM_PORT}\n  認識の画面 http://localhost:{bv.PORT}\n"
           "  Ctrl+C で終了\n")
+    if not a.no_open:       # 操作画面を自動で開く（認識の画面はこの中に埋め込まれている）
+        threading.Timer(1.0, lambda: webbrowser.open(f"http://localhost:{SIM_PORT}")).start()
     try:
         serve(SIM_PORT, Handler, "シミュレータの操作画面")
     except KeyboardInterrupt:
