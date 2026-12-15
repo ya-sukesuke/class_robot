@@ -17,6 +17,7 @@ sim.py - パソコンだけで board_vision.py と main_haku.py を動かすシ�
       python3 sim.py --no-car          main_haku を動かさない（認識だけ試す）
       python3 sim.py --selftest        画面を出さずに自己チェックだけする（認識・向きの判定）
       python3 sim.py --drivetest       画面を出さずに、物体へ近づけるか確かめる（--flip と一緒にも使える）
+      python3 sim.py --port 8101 --vision-port 8001    ポートが使われているとき
 
     → ブラウザで  http://localhost:8100   シミュレータの操作画面（物体を引く・ライトを変える）
                   http://localhost:8000   board_vision の画面（認識の確認。いつもと同じもの）
@@ -411,7 +412,8 @@ a{color:var(--accent)}
   <span class=badge id=b_field>-</span>
   <span class=badge id=b_run>-</span>
   <span class=badge id=b_side>-</span>
-  <span class=note>認識の画面（いつもの board_vision）→ <a href="http://localhost:8000" target=_blank>localhost:8000</a></span>
+  <span class=note>認識の画面（いつもの board_vision）→
+    <a href="http://localhost:__VPORT__" target=_blank>localhost:__VPORT__</a></span>
 </header>
 <div class=wrap>
 <div>
@@ -421,7 +423,7 @@ a{color:var(--accent)}
     <div class=card><h2>カメラに写っている絵 <small>board_vision に渡しているもの</small></h2>
       <img src="/stream/cam"></div>
     <div class=card><h2>board_vision が認識した結果</h2>
-      <img id=vis src="http://localhost:8000/stream/board"></div>
+      <img id=vis src="http://localhost:__VPORT__/stream/board"></div>
   </div>
 </div>
 <div>
@@ -541,7 +543,9 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         if u.path == "/":
-            return self.send(PAGE.encode(), "text/html; charset=utf-8")
+            bv = sys.modules.get("board_vision")
+            page = PAGE.replace("__VPORT__", str(bv.PORT if bv else 8000))
+            return self.send(page.encode(), "text/html; charset=utf-8")
         if u.path == "/stream/truth":
             return self.stream(lambda: W.board_image(2, annotate=True))
         if u.path == "/stream/cam":
@@ -664,9 +668,11 @@ class FakeCapture:
         return True
 
 
-def start_vision():
+def start_vision(port=None):
     """board_vision を、カメラの代わりにシミュレータの絵で動かす"""
     import board_vision as bv
+    if port:
+        bv.PORT = port
     bv.PI_IP = "127.0.0.1"                      # 自分あてに送る（car_receiver が受け取る）
     bv.cfg["corners"] = [list(p) for p in CAM_QUAD]     # 四隅は自動で入れる（クリック不要）
     bv.cfg["frame_size"] = [FRAME_W, FRAME_H]           # この解像度で指定した四隅、と教える
@@ -684,7 +690,8 @@ def serve(port, handler, what):
         ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()
     except OSError as ex:
         print(f"！！ {what}（ポート {port}）を開けません: {ex}\n"
-              f"   すでに board_vision.py や sim.py を動かしていないか確かめてください")
+              f"   すでに board_vision.py や sim.py が動いていないか確かめてください。\n"
+              f"   そのまま別のポートで動かすなら: python3 sim.py --port 8101 --vision-port 8001")
 
 
 def start_control(mode):
@@ -793,6 +800,7 @@ def drivetest(seconds=30):
 
 
 def main():
+    global SIM_PORT
     ap = argparse.ArgumentParser()
     ap.add_argument("--flip", action="store_true", help="180度回って写るフィールドにする")
     ap.add_argument("--mode", default="auto", choices=("auto", "field", "watch"), help="main_haku のモード")
@@ -800,7 +808,10 @@ def main():
     ap.add_argument("--start", action="store_true", help="起動と同時に main_haku を開始する")
     ap.add_argument("--selftest", action="store_true", help="画面を出さずに自己チェックする")
     ap.add_argument("--drivetest", action="store_true", help="画面を出さずに、物体へ近づけるか確かめる")
+    ap.add_argument("--port", type=int, default=SIM_PORT, help=f"操作画面のポート（初期値 {SIM_PORT}）")
+    ap.add_argument("--vision-port", type=int, default=8000, help="board_vision の画面のポート（初期値 8000）")
     a = ap.parse_args()
+    SIM_PORT = a.port
 
     here = os.path.dirname(os.path.abspath(__file__))
     data = os.path.join(here, "sim_data")
@@ -816,7 +827,7 @@ def main():
         drivetest()
         return
 
-    bv = start_vision()
+    bv = start_vision(a.vision_port)
     print("盤面の四隅を自動で設定しました。物体を登録します…")
     time.sleep(1.2)
     n = bv.register_all()
@@ -825,7 +836,7 @@ def main():
         start_control(a.mode)
         if a.start:
             control(True)
-    print(f"\n  操作画面   http://localhost:{SIM_PORT}\n  認識の画面 http://localhost:8000\n"
+    print(f"\n  操作画面   http://localhost:{SIM_PORT}\n  認識の画面 http://localhost:{bv.PORT}\n"
           "  Ctrl+C で終了\n")
     try:
         serve(SIM_PORT, Handler, "シミュレータの操作画面")
