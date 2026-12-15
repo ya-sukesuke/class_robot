@@ -119,8 +119,8 @@ SIDE_PULSE = 0.04       # 左右のずれを直す「ちょい旋回」1回の�
 FRONT_OFFSET = 40       # 車の中心から車体の先端（後端）までの距離[px]
 FRONT_REACH = max(FRONT_OFFSET, TIP_LEN)   # 前に一番出ている所（爪の先）までの距離[px]。ライン越え判定に使う
 SERVO_PIN = "P0"
-SERVO_RANGE = 360       # サーボが回れる角度の幅[度]。servo_test.py の画面の「回れる角度の幅」と必ず同じにする
-                        # （角度の数え方を servo_test.py と同じにするため。180 だと +90° より先へ回せない）
+SERVO_RANGE = 180       # サーボが回れる角度の幅[度]。180 にすると、下の角度の数字が実際に回る角度と同じになる
+                        # servo_test.py の「サーボの種類」も同じ（普通のサーボ 180°）にして角度を決める
 SERVO_MIN, SERVO_MAX = -90, 90   # サーボを動かしてよい範囲[度]（servo_test.py の角度）。どの命令でもこの外へは回さない
 SERVO_OPEN = 0          # はなす（腕が直立する）角度[度]
 SERVO_CLOSE = 80        # つかむ（腕を下ろす）角度[度]
