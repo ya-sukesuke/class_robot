@@ -26,7 +26,8 @@ from urllib.parse import urlparse, parse_qs
 PI_IP = "192.168.96.201"      # ラズパイのIPアドレス
 PI_PORT = 5005                # car_receiver.py と合わせる
 SEND_HZ = 10                  # ラズパイへ送る頻度[回/秒]
-CAM_ID = 2                    # 最初に使うカメラの番号。ブラウザの「カメラを切り替え」で選び直せる（選んだ番号は保存される）
+CAM_ID = 2                    # 最初に使うカメラの番号。ブラウザの「カメラを切り替え」で選び直せる
+                              # 最後に開いたカメラの番号は CAM_FILE に保存され、次回はそれを最初に開く
                               # 起動時に指定するなら  python board_vision.py --cam 1
 CAM_SCAN = 6                  # 「カメラを切り替え」で 0〜この数−1 番のカメラを探す
 CAP_W, CAP_H = 1920, 1080     # カメラの解像度（高いほどQRが読みやすい。非対応なら自動で下がる）
@@ -40,12 +41,18 @@ CAR_MARKER = "auto"           # 車の目印: "aruco"（推奨・小さくても
 ARUCO_ID = 0                  # 車に貼る ArUcoマーカーの ID（DICT_4X4_50）。これ以外のIDは無視する
 CAR_ANGLE_OFFSET = 0          # マーカー(QR)の上辺が車のどちらを向いているか: 前=0, 左=90, 右=-90, 後ろ=180
                               # （QRの中身は何でもOK。読んだ文字列は "text" として送るだけ）
+CAR_IGNORE = (45, 35, 40)     # 車の上の色（モーター・配線など）を物体と間違えないよう、車のまわりの長方形は無視する
+                              # （車の中心から 後ろ[px], 前[px], 左右の半分の幅[px]）。補正後の盤面に紫の細い枠で表示
+                              # ※ 前は、爪でつかむ物体を消さないよう 腕の長さ（約50px）より短くする
+CAR_IGNORE_HOLD = 2.0         # 車のマーカーを見失っても、この秒数は最後の位置のまわりを無視し続ける
+EDGE_IGNORE = 4               # 盤の端からこの距離[px]以内に中心がある色領域は、盤の外の物とみなして無視する
 MAX_OBJECTS = 7               # 登録できる物体の数。登録した物体以外（8個目以降・ノイズ・他の色の物）は無視する
 TRACK_DIST = 100              # 登録物体の最後の位置からこの距離[px]より遠い色領域には、その名前を付けない
                               # （物体が車の陰に隠れたとき、遠くの別の物に名前が移るのを防ぐ）
 SELECT_DIST = 40              # 未登録の物体を選択中、この距離[px]以内に動いたものは同じ物体として選択し続ける
 PORT = 8000
 CONF = "board_config.json"    # 四隅・登録物体の保存先
+CAM_FILE = "camera.json"      # 最後に開いたカメラの番号の保存先（Git で管理しないので pull で消えない）
 SNAP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "snapshots")   # 画像保存ボタンの保存先
 MAX_UPSCALE_PX = 2600         # マーカー探索で拡大するときの画像の長辺の上限[px]（大きいと遅い）
 
@@ -90,7 +97,20 @@ elif CAR_MARKER in ("aruco", "auto"):
 latest_frame = None           # 画像保存ボタン用
 qr_state = {"c": None, "size": 0, "text": "", "text_t": 0, "found": False, "kind": None}   # 前回見つけたQR（カメラ画像の座標）
 raw_scale = 1.0               # カメラ画像 ÷ ブラウザ表示 の倍率（クリック座標の換算用）
-cam = {"id": cfg.get("cam_id", CAM_ID), "req": None, "open": False}   # 使っているカメラ / 切り替えの要求
+def load_cam_id():
+    """最後に開いたカメラの番号（無ければ board_config.json の古い値 → CAM_ID）"""
+    try:
+        return int(json.load(open(CAM_FILE))["id"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return cfg.get("cam_id", CAM_ID)
+
+def save_cam_id(i):
+    try:
+        json.dump({"id": i}, open(CAM_FILE, "w"))
+    except OSError as e:
+        print("カメラ番号を保存できませんでした:", e)
+
+cam = {"id": load_cam_id(), "req": None, "open": False, "fallback": False}   # 使っているカメラ / 切り替えの要求
 lock = threading.Lock()
 tlock = threading.Lock()       # 追跡データ（tracker・登録）用
 jpgs = {"raw": None, "board": None, "mask": None}
@@ -270,6 +290,31 @@ def detect_car(frame, M, corners):
             "angle": round(ang, 1), "pts": p, "front": front, "raw_pts": pts,
             "qr_px": round(qr_state["size"]), "kind": kind}
 
+def car_box(car):
+    """CAR_IGNORE の長方形の4隅（補正後の盤面の座標）"""
+    back, front, half = CAR_IGNORE
+    a = np.radians(car["angle"])
+    f, l = np.array([np.cos(a), np.sin(a)]), np.array([-np.sin(a), np.cos(a)])
+    c = np.array([car["x"], car["y"]], float)
+    return np.array([c + front * f + half * l, c + front * f - half * l,
+                     c - back * f - half * l, c - back * f + half * l], np.float32)
+
+def on_car(car, x, y):
+    """点(x, y) が車のまわりの無視する長方形の中か"""
+    if not car:
+        return False
+    back, front, half = CAR_IGNORE
+    a = np.radians(car["angle"])
+    dx, dy = x - car["x"], y - car["y"]
+    along = dx * np.cos(a) + dy * np.sin(a)          # 前が +
+    side = -dx * np.sin(a) + dy * np.cos(a)
+    return -back <= along <= front and abs(side) <= half
+
+def on_board(x, y):
+    """点(x, y) が盤の端から EDGE_IGNORE 以上内側か"""
+    m = EDGE_IGNORE
+    return m <= x <= BOARD_W - m and m <= y <= BOARD_H - m
+
 def put_label(img, text, org, fg=(255, 255, 255), bg=(30, 30, 30), scale=0.5, thick=1):
     """背景つきの文字（映像の上でも読みやすいように）"""
     font = cv2.FONT_HERSHEY_SIMPLEX
@@ -386,8 +431,9 @@ def setup_cam(frame):
             cfg["corners"] = []
             print("解像度の縦横比が変わったので、ブラウザで四隅を指定し直してください")
     cfg["frame_size"] = [fw, fh]
-    cfg["cam_id"] = cam["id"]
     save()
+    if not cam["fallback"]:              # 自分で選んだ（保存してある）カメラが開けたときだけ保存し直す
+        save_cam_id(cam["id"])
 
 
 def loop():
@@ -406,8 +452,20 @@ def loop():
             if cap is not None:
                 cap.release()
             cap, cam["id"], cam["req"], cam["open"] = None, cam["req"], None, False
+            cam["fallback"] = False
+            save_cam_id(cam["id"])                  # 選んだカメラを次回も最初に開く
         if cap is None:
             r = open_cam(cam["id"])
+            if r is None and not cam["fallback"] and warned is None:
+                # 保存してあるカメラが開けない → ほかの番号を順に試す（保存した番号は変えない）
+                for i in range(CAM_SCAN):
+                    if i != cam["id"]:
+                        r = open_cam(i)
+                        if r is not None:
+                            print(f"カメラ {cam['id']} が開けないので、代わりにカメラ {i} を使います"
+                                  "（違うなら「カメラを切り替え」で選ぶと、次回からそれを使います）")
+                            cam["id"], cam["fallback"] = i, True
+                            break
             if r is None:
                 if warned != cam["id"]:
                     warned = cam["id"]
@@ -455,7 +513,37 @@ def loop():
                 vis = board.copy()
                 cv2.line(vis, (0, LINE_Y - 1), (BOARD_W, LINE_Y - 1), (0, 220, 255), 2)
 
+                # --- QRで車検出（物体より先に。車の上の色を物体と間違えないため）---
+                try:
+                    car = detect_car(frame, M, corners4)
+                except Exception:                      # 検出で予期しないエラーが出ても認識ループは止めない
+                    if time.time() - last_err_t > 5:   # 毎フレーム出すと読めないので5秒に1回
+                        last_err_t = time.time()
+                        print("車の検出でエラー（プログラムの不具合の可能性）:")
+                        traceback.print_exc()
+                    car = None
+                    qr_state["c"], qr_state["found"] = None, False
+                now = time.time()
+                if car:
+                    last_car, last_car_t = car, now
+                elif last_car and now - last_car_t < CAR_HOLD:
+                    car = last_car
+                out["car_found"] = bool(qr_state["found"])
+                out["car_info"] = None
+                if qr_state["found"]:
+                    cv2.polylines(raw, [(car["raw_pts"] / raw_scale).astype(np.int32)], True, (255, 0, 255), 2,
+                                  cv2.LINE_AA)
+                    out["car_info"] = {"kind": car["kind"], "px": car["qr_px"]}
+                if car:
+                    out["car"] = {k: car[k] for k in ("text", "x", "y", "angle")}
+                    box = car_box(car).astype(np.int32)       # 無視する範囲（紫の細線）
+                    cv2.polylines(vis, [box], True, (200, 80, 200), 1, cv2.LINE_AA)
+                    cv2.polylines(vis, [car["pts"].astype(np.int32)], True, (255, 0, 255), 2, cv2.LINE_AA)
+                    cv2.arrowedLine(vis, (car["x"], car["y"]), (int(car["front"][0]), int(car["front"][1])),
+                                    (255, 0, 255), 2, cv2.LINE_AA, tipLength=0.3)
+                    put_label(vis, f"{car['angle']:.0f} deg", (car["x"] + 10, car["y"] + 22), bg=(160, 0, 160))
                 # --- 色の濃い領域 = 物体 ---
+                ign_car = car or (last_car if last_car and now - last_car_t < CAR_IGNORE_HOLD else None)
                 b16 = blur.astype(np.int16)
                 chroma = b16.max(2) - b16.min(2)          # RGBの最大-最小（白・黒・灰色は小さい）
                 mask = ((chroma > chroma_min) * 255).astype(np.uint8)
@@ -466,6 +554,8 @@ def loop():
                         continue
                     m = cv2.moments(c)
                     cx, cy = int(m["m10"] / m["m00"]), int(m["m01"] / m["m00"])
+                    if on_car(ign_car, cx, cy) or not on_board(cx, cy):
+                        continue                    # 車の上（モーターなど）や盤の外の色は物体にしない
                     inner = np.zeros(mask.shape, np.uint8)
                     cv2.drawContours(inner, [c], -1, 255, -1)
                     bb, gg, rr = cv2.mean(blur, inner & mask)[:3]
@@ -500,33 +590,6 @@ def loop():
                     cv2.circle(vis, (sel["x"], sel["y"]), 29, (0, 0, 0), 1, cv2.LINE_AA)
                 out["selected"] = None if sel is None else {k: sel[k] for k in ("id", "color", "x", "y", "registered")}
 
-                # --- QRで車検出 ---
-                try:
-                    car = detect_car(frame, M, corners4)
-                except Exception:                      # 検出で予期しないエラーが出ても認識ループは止めない
-                    if time.time() - last_err_t > 5:   # 毎フレーム出すと読めないので5秒に1回
-                        last_err_t = time.time()
-                        print("車の検出でエラー（プログラムの不具合の可能性）:")
-                        traceback.print_exc()
-                    car = None
-                    qr_state["c"], qr_state["found"] = None, False
-                now = time.time()
-                if car:
-                    last_car, last_car_t = car, now
-                elif last_car and now - last_car_t < CAR_HOLD:
-                    car = last_car
-                out["car_found"] = bool(qr_state["found"])
-                out["car_info"] = None
-                if qr_state["found"]:
-                    cv2.polylines(raw, [(car["raw_pts"] / raw_scale).astype(np.int32)], True, (255, 0, 255), 2,
-                                  cv2.LINE_AA)
-                    out["car_info"] = {"kind": car["kind"], "px": car["qr_px"]}
-                if car:
-                    out["car"] = {k: car[k] for k in ("text", "x", "y", "angle")}
-                    cv2.polylines(vis, [car["pts"].astype(np.int32)], True, (255, 0, 255), 2, cv2.LINE_AA)
-                    cv2.arrowedLine(vis, (car["x"], car["y"]), (int(car["front"][0]), int(car["front"][1])),
-                                    (255, 0, 255), 2, cv2.LINE_AA, tipLength=0.3)
-                    put_label(vis, f"{car['angle']:.0f} deg", (car["x"] + 10, car["y"] + 22), bg=(160, 0, 160))
             else:
                 vis = np.zeros((BOARD_H, BOARD_W, 3), np.uint8)
                 mask = vis[:, :, 0]
@@ -1209,6 +1272,7 @@ if __name__ == "__main__":
         sys.exit()
     if "--cam" in sys.argv:
         cam["id"] = int(sys.argv[sys.argv.index("--cam") + 1])
+        save_cam_id(cam["id"])
     threading.Thread(target=loop, daemon=True).start()
     print(f"ブラウザで http://localhost:{PORT} を開いてください（送信先 {PI_IP}:{PI_PORT}）")
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

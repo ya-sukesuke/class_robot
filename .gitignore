@@ -15,3 +15,6 @@ sounds/originals/
 
 # servo_test.py で決めた角度（機械ごとに違うので Git で管理しない）
 servo_test.json
+
+# board_vision.py で最後に開いたカメラの番号（パソコンごとに違うので Git で管理しない）
+camera.json
