@@ -119,9 +119,11 @@ SIDE_PULSE = 0.04       # 左右のずれを直す「ちょい旋回」1回の�
 FRONT_OFFSET = 40       # 車の中心から車体の先端（後端）までの距離[px]
 FRONT_REACH = max(FRONT_OFFSET, TIP_LEN)   # 前に一番出ている所（爪の先）までの距離[px]。ライン越え判定に使う
 SERVO_PIN = "P0"
-SERVO_MIN, SERVO_MAX = 0, 80   # サーボを動かしてよい範囲[度]。どの命令でもこの外へは回さない
-SERVO_OPEN = 0          # はなす（腕が直立する）角度[度]
-SERVO_CLOSE = 80        # つかむ（腕を下ろす）角度[度]
+SERVO_RANGE = 360       # サーボが回れる角度の幅[度]。servo_test.py の画面の「回れる角度の幅」と必ず同じにする
+                        # （角度の数え方を servo_test.py と同じにするため。180 だと +90° より先へ回せない）
+SERVO_MIN, SERVO_MAX = 90, 170   # サーボを動かしてよい範囲[度]（servo_test.py の角度）。どの命令でもこの外へは回さない
+SERVO_OPEN = 90         # はなす（腕が直立する）角度[度]
+SERVO_CLOSE = 170       # つかむ（腕を下ろす）角度[度]
 #   ※ 直立と下ろすが逆なら、SERVO_OPEN と SERVO_CLOSE を入れ替える（python3 main_haku.py servo で確かめる）
 SERVO_WAIT = 0.6        # サーボが動き終わるまで待つ時間[秒]
 
@@ -240,7 +242,10 @@ def servo_to(a):
     if DRY_RUN or servo is None:
         print(f"  [サーボ] {a}°")
         return
-    servo.angle(a)
+    # servo.angle() は ±90° までしか受け付けないので、servo_test.py と同じ計算でパルス幅[µs] に直して送る
+    #   500〜2500µs を SERVO_RANGE の幅に割り当てる（0° = 真ん中の 1500µs）
+    us = max(500, min(2500, 1500 + a / (SERVO_RANGE / 2) * 1000))
+    servo.pulse_width_percent(us / 20000 * 100)     # 50Hz = 1周期 20000µs
 
 
 def servo_off():

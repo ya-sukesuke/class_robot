@@ -13,6 +13,7 @@ servo_test.py - サーボの角度をブラウザのスライダーで調整す�
     ・スライダー / 数字 / ←→キー で角度を変える（ゆっくり動かす速さも変えられる）
     ・−360〜360° まで選べる。普通のサーボは ±90° まで。270/360度サーボは「サーボの種類」を変えると広く回る
     ・「今の角度を はなす / つかむ にする」で2つの角度を決める → 「はなす⇄つかむ テスト」で確かめる
+    ・「動かしてよい範囲」で SERVO_MIN / SERVO_MAX を決める（テストもこの範囲の中だけで動かす）
     ・決めた角度は main_haku.py に貼る形で表示される（SERVO_OPEN / SERVO_CLOSE）
     ・「力を抜く」でサーボの信号を止める（手で動かせるようになる）
 
@@ -61,7 +62,21 @@ def main_haku_value(name, default):
         return default
 
 
+def main_haku_limits(default):
+    """main_haku.py の SERVO_MIN, SERVO_MAX = a, b を読む"""
+    try:
+        src = open(os.path.join(HERE, "main_haku.py"), encoding="utf-8").read()
+        m = re.search(r"^SERVO_MIN,\s*SERVO_MAX\s*=\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)", src, re.M)
+        return (float(m.group(1)), float(m.group(2))) if m else default
+    except OSError:
+        return default
+
+
+_smin, _smax = main_haku_limits((0, 90))
+SAVE_KEYS = ("pin", "speed", "open", "close", "min", "max", "range", "smin", "smax")
 state = {
+    "smin": _smin, "smax": _smax,     # main_haku の SERVO_MIN, SERVO_MAX（はなす⇄つかむ テストもこの中だけで動かす）
+    "note": "",             # 角度を範囲で止めたときの説明（画面に出す）
     "pin": PIN, "speed": SPEED, "min": LIMIT_MIN, "max": LIMIT_MAX, "range": SERVO_RANGE,
     "open": main_haku_value("SERVO_OPEN", 0), "close": main_haku_value("SERVO_CLOSE", 90),
     "target": None, "angle": None, "on": False, "real": REAL, "busy": "",
@@ -70,7 +85,7 @@ state = {
 }
 if os.path.exists(SAVE):
     try:
-        state.update({k: v for k, v in json.load(open(SAVE)).items() if k in ("pin", "speed", "open", "close", "min", "max", "range")})
+        state.update({k: v for k, v in json.load(open(SAVE)).items() if k in SAVE_KEYS})
     except (OSError, ValueError):
         pass
 state["target"] = state["angle"] = state["open"]   # 最初は「はなす」の角度から
@@ -79,7 +94,7 @@ servo = None
 
 
 def save():
-    json.dump({k: state[k] for k in ("pin", "speed", "open", "close", "min", "max", "range")}, open(SAVE, "w"), indent=1)
+    json.dump({k: state[k] for k in SAVE_KEYS}, open(SAVE, "w"), indent=1)
 
 
 def open_servo(pin):
@@ -134,11 +149,27 @@ def mover():
                 state["target"] = state["angle"]
 
 
-def go(a):
+def go(a, lo=None, hi=None):
+    """目標の角度を a にする。lo〜hi（省略なら画面の「範囲」）の外なら端で止め、その理由を note に書く"""
     with lock:
-        state["target"] = max(state["min"], min(state["max"], float(a)))
-        if state["released"]:               # 力を抜いていた → もう一度信号を出す
-            state["released"], state["resend"] = False, True
+        _go(float(a), state["min"] if lo is None else lo, state["max"] if hi is None else hi)
+
+
+def _go(a, lo, hi):
+    t = max(lo, min(hi, a))
+    state["note"] = "" if t == a else f"{_num(a)}° は範囲（{_num(lo)}〜{_num(hi)}°）の外なので {_num(t)}° で止めました"
+    state["target"] = t
+    if state["released"]:                   # 力を抜いていた → もう一度信号を出す
+        state["released"], state["resend"] = False, True
+
+
+def step(d):
+    """今の目標の角度から d 度動かす（±1/±5/±10 ボタン・←→キー）
+    ※ ブラウザ側で「表示中の角度 + d」を計算すると、表示の更新が遅れたときに同じ角度を何度も送ってしまうため、
+      ここ（サーバー側）で足す"""
+    with lock:
+        base = state["target"] if state["target"] is not None else state["angle"]
+        _go(base + float(d), state["min"], state["max"])
 
 
 def wait_reach(timeout=5):
@@ -153,7 +184,7 @@ def toggle_test(times=3, pause=0.6):
     try:
         for _ in range(times):
             for a in (state["close"], state["open"]):
-                go(a)
+                go(a, state["smin"], state["smax"])     # main_haku と同じく SERVO_MIN〜SERVO_MAX に収める
                 wait_reach()
                 time.sleep(pause)
     finally:
@@ -246,6 +277,7 @@ svg{width:100%;height:auto;display:block}
     <div class=big><span class=v id=ang>-</span><span class=u>°</span>
       <span class=u id=us></span><span class=u id=busy></span></div>
     <div id=over class=banner hidden></div>
+    <div id=note class=banner hidden></div>
     <input type=range id=sl min=-90 max=90 step=1>
     <div class=ticks><span id=tmin>-90°</span><span>0°</span><span id=tmax>90°</span></div>
     <div class=row style="margin-top:10px">
@@ -278,6 +310,10 @@ svg{width:100%;height:auto;display:block}
         <button class=close onclick="go(S.close)">この角度へ</button>
         <button onclick="setp('close')">今の角度にする</button></div>
     </div>
+    <div class=row style="margin-top:10px">動かしてよい範囲（SERVO_MIN〜SERVO_MAX）
+      <input type=number id=smn step=1 min=-360 max=360> 〜 <input type=number id=smx step=1 min=-360 max=360> °</div>
+    <div class=row style="margin-top:6px"><button onclick="fitS()">はなす〜つかむ に合わせる</button></div>
+    <p class=hint>テストも main_haku も、この範囲の外へは回さない（はなす・つかむ がこの外なら端で止まる）</p>
     <div class=row style="margin-top:10px">
       <button class=primary onclick="fetch('/toggle')">はなす⇄つかむ テスト（3回）</button>
     </div>
@@ -315,16 +351,19 @@ function copyCode() { navigator.clipboard.writeText($('code').textContent).then(
 $('sl').oninput = () => { dragging = true; go(+$('sl').value); };
 $('sl').onchange = () => { dragging = false; };
 $('num').onchange = () => go(+$('num').value);
-document.querySelectorAll('[data-d]').forEach(b => b.onclick = () => go((S.target ?? 0) + +b.dataset.d));
+function step(d) { fetch('/step?d=' + d).then(poll); }
+document.querySelectorAll('[data-d]').forEach(b => b.onclick = () => step(+b.dataset.d));
 document.addEventListener('keydown', e => {
   if (e.target.tagName == 'INPUT' && e.target.type == 'number') return;
   const d = e.key == 'ArrowRight' ? 1 : e.key == 'ArrowLeft' ? -1 : 0;
-  if (d) { e.preventDefault(); go((S.target ?? 0) + d * (e.shiftKey ? 5 : 1)); }
+  if (d) { e.preventDefault(); step(d * (e.shiftKey ? 5 : 1)); }
 });
 $('sp').oninput = () => { $('spv').textContent = $('sp').value + ' °/秒'; fetch('/speed?v=' + $('sp').value); };
 function lim(a, b) { fetch(`/limits?min=${a}&max=${b}`).then(poll); }
 $('rng').onchange = () => fetch('/range?v=' + $('rng').value).then(poll);
 $('pin').onchange = () => fetch('/pin?p=' + $('pin').value).then(poll);
+$('smn').onchange = $('smx').onchange = () => fetch(`/slimits?min=${$('smn').value}&max=${$('smx').value}`).then(poll);
+function fitS() { fetch(`/slimits?min=${S.open}&max=${S.close}`).then(poll); }
 $('mn').onchange = $('mx').onchange = () => fetch(`/limits?min=${$('mn').value}&max=${$('mx').value}`).then(poll);
 function arc(a, color) {   // 角度 a の位置に印
   const x = 150 + 108 * Math.sin(a * Math.PI / 180), y = 150 - 108 * Math.cos(a * Math.PI / 180);
@@ -345,14 +384,16 @@ function poll() {
     if (document.activeElement != $('sp')) { $('sp').value = s.speed; $('spv').textContent = s.speed + ' °/秒'; }
     if (document.activeElement != $('mn')) $('mn').value = s.min;
     if (document.activeElement != $('mx')) $('mx').value = s.max;
+    if (document.activeElement != $('smn')) $('smn').value = s.smin;
+    if (document.activeElement != $('smx')) $('smx').value = s.smax;
+    $('note').hidden = !s.note; $('note').textContent = s.note + (s.note ? '（広げるなら「設定 → 範囲」か「動かしてよい範囲」を変える）' : '');
     $('pin').value = s.pin;
     if (document.activeElement != $('rng')) $('rng').value = String(s.range);
     $('over').hidden = s.reach;
     $('over').textContent = `この角度は今のサーボ（±${s.reach_deg}°）では回れません。${s.us} µs で止まっています。` +
       '270/360度サーボなら「設定 → サーボの種類」を変える';
     $('v_open').textContent = s.open + '°'; $('v_close').textContent = s.close + '°';
-    const lo = Math.min(s.open, s.close), hi = Math.max(s.open, s.close);
-    $('code').textContent = `SERVO_PIN = "${s.pin}"\nSERVO_RANGE = ${s.range}\nSERVO_MIN, SERVO_MAX = ${lo}, ${hi}\nSERVO_OPEN = ${s.open}\nSERVO_CLOSE = ${s.close}`;
+    $('code').textContent = `SERVO_PIN = "${s.pin}"\nSERVO_RANGE = ${s.range}\nSERVO_MIN, SERVO_MAX = ${s.smin}, ${s.smax}\nSERVO_OPEN = ${s.open}\nSERVO_CLOSE = ${s.close}`;
     const r = s.angle * Math.PI / 180;
     $('arm').setAttribute('x2', 150 + 100 * Math.sin(r)); $('arm').setAttribute('y2', 150 - 100 * Math.cos(r));
     $('arcs').innerHTML = arc(s.open, '#1f9d55') + arc(s.close, '#d64545');
@@ -389,9 +430,16 @@ class Handler(BaseHTTPRequestHandler):
                 s["reach"] = reachable(s["angle"])
                 s["reach_deg"] = _num(state["range"] / 2)
                 s["open"], s["close"] = _num(s["open"]), _num(s["close"])
+                s["smin"], s["smax"] = _num(s["smin"]), _num(s["smax"])
                 return self.reply(json.dumps(s), "application/json")
             if p == "/set":
                 go(q["a"])
+            elif p == "/step":
+                step(q["d"])
+            elif p == "/slimits":
+                lo, hi = sorted((max(-ABS_LIMIT, float(q["min"])), min(ABS_LIMIT, float(q["max"]))))
+                state["smin"], state["smax"] = _num(lo), _num(hi)
+                save()
             elif p == "/speed":
                 state["speed"] = max(0, float(q["v"]))
                 save()
