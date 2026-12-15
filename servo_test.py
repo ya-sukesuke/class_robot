@@ -12,7 +12,7 @@ servo_test.py - サーボの角度をブラウザのスライダーで調整す�
   画面でできること
     ・スライダー / 数字 / ←→キー で角度を変える（ゆっくり動かす速さも変えられる）
     ・−360〜360° まで選べる。普通のサーボは ±90° まで。270/360度サーボは「サーボの種類」を変えると広く回る
-    ・「今の角度を はなす / つかむ にする」で2つの角度を決める → 「はなす⇄つかむ テスト」で確かめる
+    ・「今の角度を はなす / つかむ にする」か、数字を直接入れて2つの角度を決める → 「はなす⇄つかむ テスト」で確かめる
     ・「動かしてよい範囲」で SERVO_MIN / SERVO_MAX を数字で入れる（テストもこの範囲の中だけで動かす）
     ・決めた角度は main_haku.py に貼る形で表示される（SERVO_OPEN / SERVO_CLOSE）
     ・「力を抜く」でサーボの信号を止める（手で動かせるようになる）
@@ -255,6 +255,8 @@ input[type=number],select{font:inherit;padding:5px 8px;border:1px solid var(--li
 .preset .n{font-size:12px;color:var(--sub)} .preset .a{font-size:24px;font-weight:700}
 .preset.o .a{color:var(--open)} .preset.c .a{color:var(--close)}
 .preset button{width:100%;margin-top:6px}
+.preset input.a{width:100%;font-size:22px;font-weight:700;padding:2px 8px}
+.preset.o input.a{color:var(--open)} .preset.c input.a{color:var(--close)}
 pre{background:var(--bg);padding:10px;border-radius:8px;margin:0;font-size:13px}
 svg{width:100%;height:auto;display:block}
 .banner{padding:8px 12px;border-radius:8px;background:var(--chip);font-size:13px;border-left:4px solid var(--warn)}
@@ -300,16 +302,17 @@ svg{width:100%;height:auto;display:block}
   <section class=card>
     <h2>はなす / つかむ の角度を決める</h2>
     <div class=presets>
-      <div class="preset o"><div class=n>はなす（SERVO_OPEN）</div><div class=a id=v_open>-</div>
+      <div class="preset o"><div class=n>はなす（SERVO_OPEN）</div><input type=number class=a id=v_open step=1 min=-360 max=360 title="数字を入れて Enter">
         <button class=open onclick="go(S.open)">この角度へ</button>
         <button onclick="setp('open')">今の角度にする</button></div>
-      <div class="preset c"><div class=n>つかむ（SERVO_CLOSE）</div><div class=a id=v_close>-</div>
+      <div class="preset c"><div class=n>つかむ（SERVO_CLOSE）</div><input type=number class=a id=v_close step=1 min=-360 max=360 title="数字を入れて Enter">
         <button class=close onclick="go(S.close)">この角度へ</button>
         <button onclick="setp('close')">今の角度にする</button></div>
     </div>
     <div class=row style="margin-top:10px">動かしてよい範囲（SERVO_MIN〜SERVO_MAX）
       <input type=number id=smn step=1 min=-360 max=360> 〜 <input type=number id=smx step=1 min=-360 max=360> °</div>
     <div class=row style="margin-top:6px"><button onclick="fitS()">はなす〜つかむ に合わせる</button></div>
+    <p class=hint id=pres></p>
     <p class=hint id=sres></p>
     <p class=hint>数字を入れたら Enter か、欄の外をクリックで反映。テストも main_haku も、この範囲の外へは回さない</p>
     <div class=row style="margin-top:10px">
@@ -344,7 +347,15 @@ const $ = id => document.getElementById(id);
 let S = {}, dragging = false;
 for (let i = 0; i <= 11; i++) $('pin').insertAdjacentHTML('beforeend', `<option>P${i}</option>`);
 function go(a) { a = Math.max(S.min, Math.min(S.max, Math.round(a))); $('sl').value = a; $('num').value = a; fetch('/set?a=' + a); }
-function setp(k) { fetch(`/preset?k=${k}&a=${S.angle}`).then(poll); }
+function setp(k, a = S.angle) {    // はなす / つかむ の角度を a にする（省略なら今の角度）
+  if (a === '') { $('pres').textContent = '数字を入れてください'; return; }
+  fetch(`/preset?k=${k}&a=${a}`).then(r => r.text())
+    .then(t => { $('pres').textContent = t; poll(); })
+    .catch(e => { $('pres').textContent = 'ラズパイに届きませんでした: ' + e; });
+}
+$('v_open').onchange = () => setp('open', $('v_open').value);
+$('v_close').onchange = () => setp('close', $('v_close').value);
+$('v_open').onkeydown = $('v_close').onkeydown = e => { if (e.key == 'Enter') e.target.blur(); };
 function copyCode() { navigator.clipboard.writeText($('code').textContent).then(() => { $('copied').textContent = 'コピーしました'; }); }
 $('sl').oninput = () => { dragging = true; go(+$('sl').value); };
 $('sl').onchange = () => { dragging = false; };
@@ -396,7 +407,8 @@ function poll() {
     $('over').hidden = s.reach;
     $('over').textContent = `この角度は今のサーボ（±${s.reach_deg}°）では回れません。${s.us} µs で止まっています。` +
       '270/360度サーボなら「設定 → サーボの種類」を変える';
-    $('v_open').textContent = s.open + '°'; $('v_close').textContent = s.close + '°';
+    if (document.activeElement != $('v_open')) $('v_open').value = s.open;
+    if (document.activeElement != $('v_close')) $('v_close').value = s.close;
     $('code').textContent = `SERVO_PIN = "${s.pin}"\nSERVO_RANGE = ${s.range}\nSERVO_MIN, SERVO_MAX = ${s.smin}, ${s.smax}\nSERVO_OPEN = ${s.open}\nSERVO_CLOSE = ${s.close}`;
     const r = s.angle * Math.PI / 180;
     $('arm').setAttribute('x2', 150 + 100 * Math.sin(r)); $('arm').setAttribute('y2', 150 - 100 * Math.cos(r));
@@ -448,9 +460,13 @@ class Handler(BaseHTTPRequestHandler):
                 state["speed"] = max(0, float(q["v"]))
                 save()
             elif p == "/preset":
-                state[q["k"]] = _num(float(q["a"]))
+                if q["k"] not in ("open", "close"):
+                    raise KeyError(q["k"])
+                state[q["k"]] = _num(max(-ABS_LIMIT, min(ABS_LIMIT, float(q["a"]))))
                 save()
-                print(f"{'はなす' if q['k'] == 'open' else 'つかむ'} = {state[q['k']]}°")
+                msg = f"{'はなす（SERVO_OPEN）' if q['k'] == 'open' else 'つかむ（SERVO_CLOSE）'} を {state[q['k']]}° にしました"
+                print(msg)
+                return self.reply(msg)
             elif p == "/toggle":
                 if not state["busy"]:
                     threading.Thread(target=toggle_test, daemon=True).start()
