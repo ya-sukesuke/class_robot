@@ -111,6 +111,11 @@ TURN_IN_PLACE_DEG = 30  # 向きのずれがこれより大きければ、その
 SPIN_SLOW_DEG = 10      # ずれがこれ以下[度]なら、旋回を「少し回して止まる」をくり返す（行き過ぎ防止。大きいと遅い）
 SPIN_PULSE = 0.06       # 少しずつ回すときの1回の回転時間[秒]
 FACE_TOL = 10           # ラインの方を向いたとみなす向きのずれ[度]（走りながらライン／カメラで直すので厳しくしない）
+TURN_ROUGH_TOL = 25     # 「だいたい向いた」とみなすずれ[度]。ここまで向けたら進み始め、
+                        # 残りは走りながらカメラで直す（その場でぴったり向くのを待たない）
+STRAIGHT_DIFF_MAX = 0.35    # y 合わせで前進するときの左右差の上限（速度に対する割合）。
+                            # 小さいほど まっすぐ進む。大きいと蛇行してカメラの y がブレる
+LINE_ASSIST_KP = 3      # y 合わせ中、レーンの白線で横ずれを直す強さ（カメラが主役なので弱く。0 で使わない）
 AIM_AT_OBJ = True       # True: 「ラインの方」ではなく「物体の方」を向いて進む（物体めがけて動く）
 AIM_MAX_DEG = 25        # ただし、ラインの方向からこの角度[度]までしか傾けない
                         # （レーンのライントレースから外れないように。0 にすると今まで通りラインの方を向く）
@@ -218,7 +223,8 @@ ALIGN_TIME = 6.0        # x 合わせ・y 合わせのそれぞれ、この秒�
 TURN_TIMEOUT = 4.0      # その場旋回でこの秒数たっても向けなければ諦める
 JUNCTION_TOL = 7        # 分かれ目（白線→レーン）で曲がるときは、この角度[度]以内まで向きを合わせる
 JUNCTION_CHECKS = 1     # 分かれ目で「止まる→カメラが落ち着くのを待つ→確認」をする回数（1 = 確かめ直さない。増やすと正確だが遅い）
-JUNCTION_LINE_TRIES = 2 # 向いた後、ラインセンサの真ん中2つがレーンに乗るまで少しずつ回す最大回数（0 で使わない）
+JUNCTION_LINE_TRIES = 0 # 向いた後、ラインセンサの真ん中2つがレーンに乗るまで少しずつ回す最大回数（0 で使わない）
+                        # ※ y 合わせはカメラ主役にしたので既定で 0。レーンに乗せてから進みたいなら 2 に
 
 # --- ラインセンサ ---
 LINE_PINS = [17, 27, 22, 4]   # GPIO番号を「左から順」に（sensor モードで確認する）
@@ -937,13 +943,34 @@ def reach_and_pull(target, car, obj, e, line):
         return "fail"
     speed = approach_speed(rest, lead, LINE_APPROACH_SPEED if line else START_SPEED)
     if line:
-        lf.forward(speed, cam_err=e)            # 線に沿う。見失ったらカメラで直進
+        # y 合わせ：カメラで向きを直しながら まっすぐ前進（向きがずれていても走りながら直す）
+        drive_straight(speed, face_err(car, obj))
     elif abs(e) > TURN_IN_PLACE_DEG:
         turn_step(e)
     else:
         diff = clamp(KP * (0 if abs(e) < HEAD_DEADBAND else e), speed)
         drive_lr(speed + diff, speed - diff)
     return None
+
+
+def drive_straight(speed, err):
+    """カメラで見た向きのずれ err[度] を直しながら まっすぐ前進する（y 合わせ用）。
+    ハンドルはカメラが主役。レーンの白線が見えていれば弱く足して横ずれも直す。
+    ※ ラインセンサを主役にすると、線を見失った瞬間に曲がってしまい、
+      カメラで見ている y がブレて「どこで止まるか」が決まらなくなる。
+      そのため y 合わせはカメラ主役、x 合わせ（横移動）はラインセンサ主役にしてある"""
+    pos = lf.read()                     # 横線の判定も更新されるので、使わなくても読む
+    e = 0 if abs(err) < HEAD_DEADBAND else err
+    diff = KP * e
+    if pos is not None and not lf.cross and LINE_ASSIST_KP:
+        diff += LINE_ASSIST_KP * pos    # レーンから横にずれている分を少しだけ足す
+    diff = clamp(diff, speed * STRAIGHT_DIFF_MAX)
+    drive_lr(speed + diff, speed - diff)
+    lf.n += 1
+    if pos is not None:
+        lf.n_line += 1
+    lf.status = f"カメラ ずれ{err:+.0f}°" + ("" if pos is None else f" / ライン {pos:+.1f}")
+    return lf.status
 
 
 def turn_to(ang, tol=FACE_TOL, checks=1):
@@ -1156,8 +1183,10 @@ def align_x(target):
     ang = 0 if lane > car["x"] else 180             # 右へ行くなら 0°、左なら 180°
     sgn = 1 if ang == 0 else -1
     print(f"x 合わせ: x={car['x']:.0f} → レーン x={lane:.0f}")
-    if not turn_to(ang, X_TURN_TOL, 1):     # 横へ走る間はラインセンサが直すので、ざっくり向ければよい
-        return False
+    # 横へ走る間はラインセンサが線に乗せ続けるので、ざっくり向けば足りる。
+    # 向けなくても、走りながらカメラ（cam_err）とラインセンサで直すのでこのまま進む
+    if not turn_to(ang, X_TURN_TOL):
+        print("  ぴったり向けなかったが、ラインセンサに乗せながら直すのでこのまま進む")
     lf.reset()
     closing.reset()
     t0 = t_lost = time.time()
@@ -1195,12 +1224,12 @@ def align_x(target):
 def align_y(target):
     """4. ラインの方を向き、レーンをライントレース＋カメラで car_pos_obj まで進む
     → つかむ → 引く → はなす → 中央の白線まで後退"""
-    print("y 合わせ: レーンを car_pos_obj まで進む")
-    # 分かれ目：しっかり前（物体＝レーンの方向）を向いてから進む
+    print("y 合わせ: カメラで向きを直しながら、まっすぐ car_pos_obj まで進む")
+    # だいたい物体の方を向けたら進み始める。残りのずれは走りながらカメラで直す
     car, objs = sense()
-    if not turn_to(aim_angle(car, objs.get(target)), JUNCTION_TOL, JUNCTION_CHECKS):
-        return False
-    center_on_line()
+    if not turn_to(aim_angle(car, objs.get(target)), TURN_ROUGH_TOL):
+        print("  ぴったり向けなかったが、走りながらカメラで直すのでこのまま進む")
+    center_on_line()        # JUNCTION_LINE_TRIES = 0 なら何もしない
     lf.reset()
     closing.reset()
     grab_try["n"] = 0
@@ -1225,7 +1254,7 @@ def align_y(target):
         if r == "fail":
             break
         if time.time() - last > LINE_PRINT:
-            print(f"  [ライン] {lf.status}  残り {grab_rest(car, obj):.0f}px")
+            print(f"  [前進] {lf.status}  残り {grab_rest(car, obj):.0f}px")
             last = time.time()
         time.sleep(LOOP_DT)
     stop()
@@ -1403,12 +1432,13 @@ def main():
 
                 elif phase == "FACE":
                     fe = face_err(car, obj)         # 物体の方（ほぼラインの方）を向く
-                    if abs(fe) <= FACE_TOL:
+                    # ぴったり向くのは待たない。だいたい向けたら進み、残りは走りながら直す
+                    if abs(fe) <= TURN_ROUGH_TOL:
                         stop()
                         lf.reset()
                         closing.reset()
                         phase = "LINE"
-                        msg = "物体の方を向いた → ライントレース開始"
+                        msg = f"だいたい物体の方を向いた（ずれ{fe:+.0f}°）→ 前進開始"
                     else:
                         turn_step(fe)
                         msg = f"物体の方へ回転 ずれ{fe:+.0f}°"
@@ -1433,7 +1463,8 @@ def main():
                             msg = "前方がラインに近く届かない → 諦める"
                     else:
                         speed = approach_speed(rest, lead, LINE_APPROACH_SPEED)
-                        msg = lf.forward(speed, cam_err=err_b)
+                        # カメラで向きを直しながら まっすぐ前進（y 合わせはカメラが主役）
+                        msg = drive_straight(speed, face_err(car, obj))
                 msg = f"<{phase}> {target}: 距離 {dist_b:.0f}px  {msg}"
 
         # ---- つかむ → 引き返す → はなす → その場で待機 ----
