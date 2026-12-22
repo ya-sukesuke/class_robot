@@ -111,11 +111,14 @@ TURN_SIGN = 1           # 目標と逆向きに曲がっていく場合は -1 �
 
 # --- 回り込み・つかむ ---
 STAGE_DIST = 110        # ブロックの自陣側、この距離[px]のレーン上の点にまず移動する
+                        # ※ 短くすると下がる量は減るが、ここから車の中心が car_pos_obj に着くまで
+                        #   (STAGE_DIST − ARM_LEN − GRAB_GAP) px しかライントレースできない。
+                        #   80 以下にするとレーンに乗る前に着いてしまう
 STAGE_TOL = 25          # その点からこの距離[px]以内なら「着いた」
                         # （ただの通過点なので厳しくしない。厳しいと行き過ぎて何度も回り込み直す）
 LANE_TOL = 55           # ライントレース中、車がレーンから横にこれ以上[px]ずれたら移動し直す
-RELANE_MIN_REST = 60    # ただし、つかむ位置まで残りこれ以下[px]ならやり直さない（ラインを見失うたびに
-                        # 110px も下がり直していると遅いので、近くまで来ていたら微調整で済ませる）
+RELANE_MIN_REST = 90    # ただし、つかむ位置まで残りこれ以下[px]ならやり直さない（ラインを見失うたびに
+                        # レーンの手前まで下がり直していると遅いので、途中まで来ていたら微調整で済ませる）
 BOARD_W_CM = 180       # 盤面（補正後の画像の横 BOARD_W[px]）の実際の横幅[cm]。測って書く
 PX_PER_CM = BOARD_W / BOARD_W_CM
 ARM_LEN_CM = 15         # 車の中心（QRの中心）から腕（つかむ所）までの長さ[cm]。測って書く
@@ -128,23 +131,24 @@ TIP_LEN = TIP_LEN_CM * PX_PER_CM
 GRAB_GAP = 10           # つかむ位置を、物体のこれだけ[px]手前にする（車体側へずらす）
                         # ※ ARM_LEN_CM の測り違いを、測り直さずに直すためのつまみ（1cm ≒ 3.3px）
                         #   物体にぶつかってからアームを下ろすなら上げる／爪が届かないなら下げる
-GRAB_TOL = 12           # car_pos_obj までの残りがこれ以下[px]で止まってつかむ
+GRAB_TOL = 10           # car_pos_obj までの残りがこれ以下[px]で止まってつかむ（y はていねいに合わせる）
 GRAB_AIM_DEG = 10       # カメラで近づくとき、物体がこの角度[度]以内で正面になければ向き直してからつかむ
-GRAB_SLOW_DIST = 70     # car_pos_obj までこの距離[px]以内になったら、近づくほど減速する
-APPROACH_MIN_SPEED = 40 # ただし落とすのはこの速度[%]まで（MIN_SPEED まで落とすと遅すぎて勝負にならない）
+GRAB_SLOW_DIST = 90     # car_pos_obj までこの距離[px]以内になったら、近づくほど減速する
+                        # （y 合わせは遅くてよいので、早めに減速を始めて確実に止める）
+APPROACH_MIN_SPEED = 30 # ただし落とすのはこの速度[%]まで
 CAM_DELAY = 0.3         # カメラの位置が届くまでの遅れ＋止まるまでの惰性[秒]。この時間に進む分だけ早めに止める
                         # （物体の前で行き過ぎる・ぶつかるなら上げる、手前で止まりすぎるなら下げる）
 LEAD_MAX = 60           # 早めに止める距離の上限[px]
 FINE_TRIES = 4          # 止まった後の「ちょい前進／ちょい後退／ちょい旋回」で位置を合わせる最大回数
 FINE_PULSE = 0.08       # ちょい動かす1回の時間[秒]
-FINE_SETTLE = 0.15      # 止まってから、カメラの位置が落ち着くまで待つ時間[秒]
+FINE_SETTLE = 0.12      # 止まってから、カメラの位置が落ち着くまで待つ時間[秒]
 # つかめる状態か（これを全部満たしたときだけアームを下ろす）
 GRAB_SIDE_TOL = 16      # 物体が爪の真ん中から左右にこれ以下[px]ずれていればOK（約5cm）
 GRAB_CONFIRM = 1        # 止まった状態で、続けてこの回数「つかめる」と確かめてから下ろす（カメラの揺れ対策）
                         # （2 にすると確実だが、確かめ直すたびに 0.1〜0.15秒ずつ遅くなる）
-CONFIRM_WAIT = 0.1      # 2回目以降の確認の待ち時間[秒]（カメラの次の位置が届くまで。1回目は FINE_SETTLE）
+CONFIRM_WAIT = 0.08     # 2回目以降の確認の待ち時間[秒]（カメラの次の位置が届くまで。1回目は FINE_SETTLE）
 GRAB_RETRIES = 2        # つかめる状態にできなかったとき、少し下がって近づき直す最大回数（超えたら諦める）
-GRAB_RETRY_BACK = 20    # 近づき直すときに下がる距離[px]
+GRAB_RETRY_BACK = 15    # 近づき直すときに下がる距離[px]
 SIDE_PULSE = 0.04       # 左右のずれを直す「ちょい旋回」1回の時間[秒]
 FRONT_OFFSET = 40       # 車の中心から車体の先端（後端）までの距離[px]
 FRONT_REACH = max(FRONT_OFFSET, TIP_LEN)   # 前に一番出ている所（爪の先）までの距離[px]。ライン越え判定に使う
@@ -155,15 +159,18 @@ SERVO_MIN, SERVO_MAX = -90, 90   # サーボを動かしてよい範囲[度]（s
 SERVO_OPEN = 0          # はなす（腕が直立する）角度[度]
 SERVO_CLOSE = 80        # つかむ（腕を下ろす）角度[度]
 #   ※ 直立と下ろすが逆なら、SERVO_OPEN と SERVO_CLOSE を入れ替える（python3 main_haku.py servo で確かめる）
-SERVO_WAIT = 0.6        # サーボが動き終わるまで待つ時間[秒]
+SERVO_WAIT = 0.4        # サーボが動き終わるまで待つ時間[秒]（つかむ・はなすたびに必ず待つので効く。
+                        #   アームが下りきる前に動き出すなら上げる）
 
 # --- 引き返す（後退）---
 PULL_SPEED = 65         # 後退して引く速度[%]（物体をつかんでいるとき）
-RETURN_SPEED = 80       # 物体を持っていないときの後退の速度[%]（白線へ戻る・やり直しで下がる）
+RETURN_SPEED = 70       # 物体を持っていないときの後退の速度[%]（白線へ戻る・やり直しで下がる）
+                        # （速いほど白線を行き過ぎて下がりすぎ、前進して戻る分むだになる）
 PULL_TIME = 6.0         # 白線に着かなくても、この秒数で引くのをやめる
-STALL_TIME = 0.8        # 引いている途中、この秒数ほとんど動かなければ「止まった → OK」として、はなす
+STALL_TIME = 0.6        # 引いている途中、この秒数ほとんど動かなければ「止まった → OK」として、はなす
 STALL_PX = 3            # この距離[px]以下しか動いていなければ「止まっている」とみなす
-BACK_OFF_CM = 8         # はなした後、旋回しても爪で物体を払わないようにこの距離[cm]下がる
+BACK_OFF_CM = 5         # はなした後、旋回しても爪で物体を払わないようにこの距離[cm]下がる
+                        # （下がった分は次の x 合わせで前進して戻ることになるので、払わない範囲で短く）
 BACK_OFF_DIST = BACK_OFF_CM * PX_PER_CM
 BACK_OFF_TIME = 1.5     # 下がるのにこの秒数かかったらやめる
 BACK_OFF_BLIND = 0.6    # はなした時に車が見えなければ、この秒数だけ下がる
@@ -186,15 +193,20 @@ START_USE_LINE = True   # True: レーンの付け根（中央の白線）まで
 HOME_LINE_Y = 143       # 自陣の「中央の白線」（ループの下側の横線。レーンの付け根）の y[px]。
                         # 動画からの推定値（BOARD_H=300 のとき）→ 盤面画像で確かめる。BOARD_H を変えたらこれも変える
 HOME_TOL = 4            # 白線よりこれ以上[px]後ろにいたら、前進して白線に戻る（大きいとセンサが白線に乗らない）
+BACK_LINE_STOP = 10     # 白線まで下がるとき、この距離[px]手前で止める（行き過ぎて下がりすぎないように）
 LINE_LOOP = True        # True: 2〜4 を競技終了までくり返す / False: 1回やったらカメラだけの制御へ
 START_SPEED = 70        # 正面の物体へ進む速度[%]
 FRONT_CONE_DEG = 25     # 車の正面からこの角度[度]以内にある物体を「正面の物体」とする
 START_FIND_TIME = 5.0   # 最初の物体をこの秒数探しても見つからなければ、つかむのを飛ばす
 START_GO_TIME = 8.0     # 最初の物体（またはレーンの付け根）へ進むのにこの秒数かかったら諦める
 BACK_LINE_TIME = 5.0    # 中央の白線まで後退する最大時間[秒]
-LINE_SPEED = 80         # 中央の白線に沿って横へ動く速度[%]
-X_TOL = 10              # レーンの x とのずれがこれ以下[px]なら「x が合った」
-X_SLOW_DIST = 50        # レーンまでこの距離[px]以内になったら、近づくほど APPROACH_MIN_SPEED へ減速する
+LINE_SPEED = 90         # 中央の白線に沿って横へ動く速度[%]（x 合わせはアタリをつけるだけなので速く）
+X_TOL = 20              # レーンの x とのずれがこれ以下[px]なら「x が合った」
+                        # （ここはアタリでよい。残りのずれは y 合わせのライントレースと微調整で寄せる）
+X_SLOW_DIST = 30        # レーンまでこの距離[px]以内になったら、近づくほど X_MIN_SPEED へ減速する
+X_MIN_SPEED = 60        # x 合わせで落とす下限の速度[%]（y 合わせと違い、ここは速さ優先）
+X_TURN_TOL = 12         # 白線に沿って横へ動くために回るときの、向きの許容[度]
+                        # （横へ走る間はラインセンサが直してくれるので、厳しく向けても時間の無駄）
 ALIGN_TIME = 6.0        # x 合わせ・y 合わせのそれぞれ、この秒数で諦める
 TURN_TIMEOUT = 4.0      # その場旋回でこの秒数たっても向けなければ諦める
 JUNCTION_TOL = 7        # 分かれ目（白線→レーン）で曲がるときは、この角度[度]以内まで向きを合わせる
@@ -210,7 +222,7 @@ LINE_KP_REF = 35        # LINE_KP はこの速度のときの値。速度を上�
 LINE_CAM_KP = 0.3       # ライントレース中もカメラの向き[度]で少し補正する（蛇行しても平均して真っすぐ進むように。0 で使わない）
 LINE_DIFF_MAX = 0.7     # 左右の速度差の上限（速度に対する割合）。1.0 だと内側の車輪が止まるまで曲げるので、
                         # 速いときに振りすぎて線から外れる。下げると線から外れにくいが曲がり切れなくなる
-LINE_APPROACH_SPEED = 75    # ブロックへライントレースで近づく速度[%]
+LINE_APPROACH_SPEED = 65    # ブロックへライントレースで近づく速度[%]（y 合わせは確実さ優先で控えめ）
 LINE_LOST_TIME = 0.5    # 線を見失ってもこの秒数は直前の曲がり方を続ける。過ぎたらカメラの向きで直進
 CROSS_COUNT = 3         # 白のセンサがこの個数以上なら「横線（交差点）」→ 真っすぐ進む
 MIN_SPEED = 25          # これより遅いとTTモーターが回らない[%]
@@ -757,7 +769,7 @@ def pull_and_release(target, on_lane=True):
             return use_line and lf.cross    # カメラが無いときはラインセンサの横線で止める
         now = time.time()
         rest = (c["y"] - HOME_LINE_Y) * OPP     # 白線までの残り[px]
-        if use_line and rest <= pull_close.lead(rest):  # カメラの遅れの分だけ早めに止める
+        if use_line and rest <= pull_close.lead(rest) + BACK_LINE_STOP:   # 手前で止める（下がりすぎない）
             print("  白線まで引いた")
             return True
         if st["x"] is None or math.hypot(c["x"] - st["x"], c["y"] - st["y"]) > STALL_PX:
@@ -790,7 +802,8 @@ def back_to_line(fix_overshoot=True):
         if c is None:
             return lf.cross             # カメラが無いときはラインセンサの横線で止める
         rest = (c["y"] - HOME_LINE_Y) * OPP     # 白線までの残り[px]
-        return rest <= back_close.lead(rest)    # 速く下がるので、カメラの遅れの分だけ早めに止める
+        # カメラの遅れの分 + BACK_LINE_STOP だけ手前で止める（行き過ぎると前進して戻る分むだになる）
+        return rest <= back_close.lead(rest) + BACK_LINE_STOP
 
     back_straight(BACK_LINE_TIME, reached, speed=RETURN_SPEED)
     if fix_overshoot:
@@ -848,12 +861,21 @@ class Closing:
 closing = Closing()
 
 
+def ramp_speed(rest, lead, base, slow_dist, min_speed):
+    """目標までの残り[px]に合わせた速度[%]。遠いうちは base、
+    残り slow_dist から近づくほど min_speed までなめらかに落とす"""
+    k = min(1.0, max(0.0, (rest - lead) / slow_dist))
+    return min_speed + (base - min_speed) * k
+
+
 def approach_speed(rest, lead, base):
-    """つかむ位置までの残り[px]に合わせた速度[%]。
-    遠いうちは base、近づくほど APPROACH_MIN_SPEED までなめらかに落とす
-    （MIN_SPEED まで落とすと最後の 1m がとても遅くなり、スピードで勝負できないため）"""
-    k = min(1.0, max(0.0, (rest - lead) / GRAB_SLOW_DIST))
-    return APPROACH_MIN_SPEED + (base - APPROACH_MIN_SPEED) * k
+    """y 合わせ（物体へ近づく）の速度[%]。確実に止めたいので早めに・低くまで落とす"""
+    return ramp_speed(rest, lead, base, GRAB_SLOW_DIST, APPROACH_MIN_SPEED)
+
+
+def align_speed(rest, lead):
+    """x 合わせ（白線に沿って横へ動く）の速度[%]。アタリをつけるだけなので速いまま寄せる"""
+    return ramp_speed(rest, lead, LINE_SPEED, X_SLOW_DIST, X_MIN_SPEED)
 
 
 def reach_and_pull(target, car, obj, e, line):
@@ -1105,7 +1127,7 @@ def align_x(target):
     ang = 0 if lane > car["x"] else 180             # 右へ行くなら 0°、左なら 180°
     sgn = 1 if ang == 0 else -1
     print(f"x 合わせ: x={car['x']:.0f} → レーン x={lane:.0f}")
-    if not turn_to(ang, JUNCTION_TOL, JUNCTION_CHECKS):
+    if not turn_to(ang, X_TURN_TOL, 1):     # 横へ走る間はラインセンサが直すので、ざっくり向ければよい
         return False
     lf.reset()
     closing.reset()
@@ -1131,9 +1153,7 @@ def align_x(target):
         if not safe_ahead(car):
             print("  前方が壁に近い")
             break
-        k = min(1.0, max(0.0, (rest - lead) / X_SLOW_DIST))
-        speed = APPROACH_MIN_SPEED + (LINE_SPEED - APPROACH_MIN_SPEED) * k
-        lf.forward(speed, cam_err=wrap180(ang - car["angle"]) * TURN_SIGN)
+        lf.forward(align_speed(rest, lead), cam_err=wrap180(ang - car["angle"]) * TURN_SIGN)
         if time.time() - last > LINE_PRINT:
             print(f"  [ライン] {lf.status}  残り {rest:.0f}px")
             last = time.time()
