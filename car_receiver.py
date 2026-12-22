@@ -9,6 +9,9 @@ main.py からの使い方:
 
   car  : {"text": "car1", "x": 300, "y": 80, "angle": -90.0}
          見えていない／データが古いときは None
+  first: board_vision で ★ を付けた「最初に狙う物体」の名前。指定なしなら None
+         car_receiver.get_first() で取る
+
   objs : {"green1": {"id": "green1", "color": "green", "x": 120, "y": 250,
                       "crossed": true, "registered": true, "rgb": [...]}, ...}
          objs["green1"] のように名前で取り出せる。データが古いときは {}
@@ -61,6 +64,11 @@ def get_location():
     """(car, objs) を返す。データが古いときは (None, {})"""
     car, objs, _ = get_location_t()
     return car, objs
+
+def get_first():
+    """board_vision で指定した「最初に狙う物体」の名前。指定なし・未受信なら None"""
+    data = get_data()
+    return None if data is None else data.get("first")
 
 def get_location_t():
     """(car, objs, 受信時刻) を返す。データが古いときは (None, {}, 0.0)。

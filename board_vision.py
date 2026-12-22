@@ -92,7 +92,8 @@ BY_MARK = {"形": "shape", "形(色ちがい)": "shape?", "形(うすい色)": "
 #   flip: 盤が 180度 回って写るカメラ位置のとき True。補正後の画像を180度回して
 #         「自陣が上(y=0側) / 中央の仕切りが下端(y=BOARD_H)」にそろえる
 #         （こうしておけば main_haku.py は FIELD = "top" に固定でき、向きの推測が要らない）
-cfg = {"corners": [], "chroma_min": 60, "colors": DEFAULT_COLORS, "objects": [], "flip": False}
+cfg = {"corners": [], "chroma_min": 60, "colors": DEFAULT_COLORS, "objects": [], "flip": False,
+       "first": None}        # "first": 最初に狙う物体の名前（main.py が必ず最初に引きに行く）
 if os.path.exists(CONF):
     cfg.update(json.load(open(CONF)))
     for k in ("rgb_lo", "rgb_hi"):            # 旧形式の設定は無視
@@ -797,6 +798,7 @@ def loop():
                 result.update(out)
             if time.time() - last_send > 1 / SEND_HZ:
                 send = {k: out[k] for k in ("objects", "missing", "car")}   # 登録した物体と車だけ送る
+                send["first"] = cfg.get("first")    # 最初に狙う物体の名前（指定なしなら None）
                 send["t"] = time.time()
                 try:
                     sock.sendto(json.dumps(send).encode(), (PI_IP, PI_PORT))
@@ -1090,6 +1092,7 @@ pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding
 const $ = id => document.getElementById(id);
 const COLORS = {red:'#d63a3a', orange:'#f08a1c', yellow:'#f2cc1d', green:'#1c9a6c', blue:'#2a62d4'};
 let sel = null;          // 選択中 {id, color, x, y, registered}
+let firstName = null;    // 最初に狙う物体の名前
 let selColor = null;
 let lastJ = null, regObjs = [];
 const MAX_OBJ = __MAX_OBJ__;   // 登録できる物体の数（これ以外は無視）
@@ -1274,22 +1277,27 @@ function renderTable() {
   const miss = new Set(lastJ ? lastJ.missing : []);
   const by = {};
   if (lastJ) lastJ.objects.forEach(o => { by[o.id] = o.by; });
-  $('tbl').innerHTML = '<table><tr><th>名前</th><th>色</th><th>実測色</th><th>形(面積/細長さ)</th><th>位置</th><th></th></tr>' +
+  $('tbl').innerHTML = '<table><tr><th>名前</th><th>色</th><th>実測色</th><th>形(面積/細長さ)</th><th>位置</th><th>最初に狙う</th><th></th></tr>' +
     regObjs.map(o => `<tr><td><b>${o.name}</b>${miss.has(o.name) ? ' <span class=miss>見えない</span>'
         : (by[o.name] && by[o.name] != '色' ? ` <span class=miss>${by[o.name]}で一致</span>` : '')}</td>
       <td><span class=sw style="background:${COLORS[o.color]}"></span> ${o.color}</td>
       <td><span class=sw style="background:rgb(${o.rgb})"></span></td>
       <td class=mono>${o.shape ? Math.round(o.shape.area) + ' / ' + o.shape.aspect.toFixed(2) : '-'}</td>
       <td class=mono>(${o.x}, ${o.y})</td>
+      <td style="text-align:center"><button class="small" title="main.py が最初に必ず引きに行く物体"
+        onclick="setFirst('${o.name}')">${o.name == firstName ? '\u2605' : '\u2606'}</button></td>
       <td style="text-align:right"><button class="small danger" onclick="del('${o.name}')">削除</button></td></tr>`).join('') +
-    '</table>';
+    '</table>' +
+    (firstName ? `<div class=hint>最初に狙う物体: <b>${firstName}</b>（★をもう一度押すと指定を消せます）</div>`
+               : '<div class=hint>★ を押すと「最初に必ず引きに行く物体」を決められます（未指定なら車の正面にある物体）</div>');
 }
+function setFirst(name) { fetch('/first?name=' + encodeURIComponent(name)).then(load); }
 function del(name) { fetch('/delete?name=' + encodeURIComponent(name)).then(() => {
   if (sel && sel.id == name) { sel = null; renderSel(); } load(); }); }
 
 function load() {
   fetch('/cfg').then(r => r.json()).then(c => {
-    regObjs = c.objects; renderTable(); renderGuide();
+    regObjs = c.objects; firstName = c.first; renderTable(); renderGuide();
     if (document.activeElement != $('cm')) { $('cm').value = c.chroma_min; $('cmv').textContent = c.chroma_min; }
     $('fliphint').textContent = c.flip
       ? '✓ 180度回して表示中。下の盤面で「自陣（ブロックが無い奥の壁）が上」になっていればOK'
@@ -1426,17 +1434,26 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/register":
             msg = register(q["color"][0], q["name"][0])
             return self.reply(msg.encode())
+        elif u.path == "/first":
+            name = q["name"][0]
+            with tlock:
+                cfg["first"] = None if cfg.get("first") == name else name
+            save()
+            print("最初に狙う物体:", cfg["first"] or "指定なし")
         elif u.path == "/delete":
             name = q["name"][0]
             with tlock:
                 cfg["objects"] = [o for o in cfg["objects"] if o["name"] != name]
                 tracker.forget(name)
+                if cfg.get("first") == name:
+                    cfg["first"] = None
             if selected["id"] == name:
                 selected.update(id=None, x=None, y=None)
             save()
         elif u.path == "/clear":
             with tlock:
                 cfg["objects"] = []
+                cfg["first"] = None
                 tracker.forget()
             selected.update(id=None, x=None, y=None)
             save()
