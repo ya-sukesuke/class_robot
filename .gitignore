@@ -19,5 +19,3 @@ servo_test.json
 # board_vision.py で最後に開いたカメラの番号（パソコンごとに違うので Git で管理しない）
 camera.json
 
-# sim.py がシミュレータ用に作る設定・画像（本番の設定とは別）
-sim_data/

@@ -1466,7 +1466,7 @@ if __name__ == "__main__":
         srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError as e:
         sys.exit(f"！！ ポート {PORT} を開けません: {e}\n"
-                 "   board_vision.py や sim.py がもう動いていないか確かめてください"
+                 "   board_vision.py がもう動いていないか確かめてください"
                  f"（調べ方: lsof -nP -iTCP:{PORT} -sTCP:LISTEN）")
     print(f"画面: {url} （送信先 {PI_IP}:{PI_PORT}）")
     if OPEN_BROWSER and "--no-open" not in sys.argv:
