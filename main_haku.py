@@ -62,9 +62,14 @@ LINE_Y = 300                  # 中央のライン（仕切り）の y[px]。
                               # 四隅を「自陣の端」と「中央の仕切り」でクリックしているので、仕切りは補正後の画像の下端(=BOARD_H)
                               # ※ board_vision と BOARD_H が違うと、自陣の物体がすべて「相手側」扱いになり、何も狙わない
 FIELD = "auto"                # フィールドは2種類あり、カメラから見ると盤が 180度 回って写ることがある。
-                              #   "auto"   … 起動時に自動で判定する（ふつうはこれ）
+                              #   "auto"   … 起動時に自動で判定する
                               #   "top"    … 自陣は必ず画像の上側（y が小さい方）に写る
                               #   "bottom" … 自陣は必ず画像の下側（y が大きい方）に写る
+                              # ★おすすめ： board_vision.py の「① 四隅の指定」にある
+                              #   「自陣が下に写っている → 180度回す」を押して、補正後の盤面を
+                              #   「自陣が上」にそろえてから、ここを "top" に固定する。
+                              #   カメラは試合中に動かないので、1回決めれば二度と迷わない。
+                              #   "auto" は推測なので、置き方しだいで外すことがある
 OUR_SIDE = "top"              # 自陣が補正後の盤面画像の 上(y < LINE_Y) なら "top"、下なら "bottom"
                               # （FIELD = "auto" のときは起動時に上書きされる。判定できなければこの値を使う）
 SAFE_MARGIN = 30              # 盤の端からこの距離[px]より外へは進まない（外周壁に当てない）
@@ -81,6 +86,8 @@ LANE_XS = []                  # ブロックが乗っている白線（レーン
 FIELD_FIND_TIME = 4.0         # 車と物体が見えるのをこの秒数まで待つ
 FIELD_MIN_DIST = 20           # 車と物体の y の差がこれ[px]未満のときは、どちらが相手側か決めない
 FIELD_SAMPLES = 5             # この回数ぶん見て、多かった方を採用する（カメラの揺れ・誤検出の対策）
+FIELD_ANGLE_MIN = 0.5         # 車の向きを手がかりにしてよい範囲。真横（0°/180°）に近いと
+                              # どちらが相手側か分からないので、sin がこれ未満なら使わない（0.5 = 30度）
 
 # --- 相手に引かれたかの判断 ---
 PULLED_DIST = 25        # 一番自陣寄りにあった位置から、これ以上[px]相手側へ動いたら「引かれた」
@@ -1226,39 +1233,67 @@ def align_y(target):
     return False
 
 
+def field_vote(car, objs):
+    """1フレーム分の「自陣は画像のどちら側か」の判断 → (side, 理由) / 決められなければ (None, 理由)
+
+    手がかりは3つあるが、あてになる順に使う。
+      ① 車の向き … スタート時はかならず相手の方を向いている（前進して取りに行くため）
+      ② 車の位置 … スタート時はかならず自陣の奥にいる
+      ③ 物体の位置 … 物体は自分と相手の間にあるので、物体がある方が相手側
+    ①②は「スタート時の置き方」から決まるので確か。①と②が一致すればそれを採る。
+    ③は車が物体を追い越した後だと逆になるので、①②で決まらないときだけ使う
+    （以前は③を最優先にしていたため、車が前に出ていると判定を外していた）"""
+    s = math.sin(math.radians(car["angle"]))
+    by_angle = ("top" if s > 0 else "bottom") if abs(s) >= FIELD_ANGLE_MIN else None
+    by_pos = None
+    if abs(car["y"] - BOARD_H / 2) >= FIELD_MIN_DIST:
+        by_pos = "top" if car["y"] < BOARD_H / 2 else "bottom"
+    if by_angle is not None and by_angle == by_pos:
+        return by_angle, "車は自陣の奥にいて相手の方を向いている"
+    if objs:
+        ys = sorted(o["y"] for o in objs.values())
+        mid = ys[len(ys) // 2]              # 物体の y の真ん中（1個だけ外れていても大丈夫なように）
+        if abs(mid - car["y"]) >= FIELD_MIN_DIST:
+            return ("top" if mid > car["y"] else "bottom"), "車から見て物体がある方を相手側にした"
+    if by_angle is not None:
+        return by_angle, "車が向いている方を相手側にした"
+    if by_pos is not None:
+        return by_pos, "車がいる方を自陣にした"
+    return None, "手がかりなし（車が盤の真ん中で真横を向いている）"
+
+
 def detect_field():
     """「自陣が盤面画像のどちら側に写っているか」を起動時に決める（FIELD = "auto" のとき）。
     フィールドは2種類あり、カメラから見ると盤が 180度 回って写ることがある。
-    これを間違えると、y の向きが逆になって物体と真逆へ進んでしまう"""
+    これを間違えると、y の向きが逆になって物体と真逆へ進んでしまう。
+    ※ 確実にしたいなら board_vision 側で向きをそろえて FIELD を "top" に固定する（FIELD の説明を参照）"""
     if FIELD in ("top", "bottom"):
         apply_side(FIELD, "（FIELD で固定）")
         return
-    print("自陣の向きを判定中…（車と物体が見えるのを待つ）")
-    votes, last_t = [], 0.0
+    print("自陣の向きを判定中…（車が見えるのを待つ）")
+    votes, whys, last_t = [], {}, 0.0
     t0 = time.time()
     while len(votes) < FIELD_SAMPLES and time.time() - t0 < FIELD_FIND_TIME:
         car, objs, recv_t = car_receiver.get_location_t()
         # 同じデータは何回数えても1枚の写真なので、新しく届いた分だけ数える（1フレーム1票）
-        if recv_t != last_t and car is not None and objs:
+        if recv_t != last_t and car is not None:
             last_t = recv_t
-            ys = sorted(o["y"] for o in objs.values())
-            mid = ys[len(ys) // 2]              # 物体の y の真ん中（1個だけ外れていても大丈夫なように）
-            if abs(mid - car["y"]) >= FIELD_MIN_DIST:
-                votes.append("top" if mid > car["y"] else "bottom")
+            side, why = field_vote(car, objs)
+            print(f"  車 ({car['x']},{car['y']}) 向き {car['angle']:.0f}° 物体 {len(objs)}個"
+                  f" → {side or '判定できない'}（{why}）")
+            if side:
+                votes.append(side)
+                whys[side] = why
         time.sleep(0.03)
-    if votes:
-        side = max(("top", "bottom"), key=votes.count)
-        apply_side(side, f"（車から見て物体がある方を相手側にした: {votes.count(side)}/{len(votes)}回）")
-        return
-    car, _ = car_receiver.get_location()
-    if car is None:
+    if not votes:
         apply_side(OUR_SIDE_CFG, "（車が見えないので設定のまま。board_vision.py を確認）")
-    elif abs(car["y"] - BOARD_H / 2) >= FIELD_MIN_DIST:
-        apply_side("top" if car["y"] < BOARD_H / 2 else "bottom",
-                   "（物体が見えないので、車がいる方を自陣にした）")
-    else:
-        apply_side("top" if math.sin(math.radians(car["angle"])) > 0 else "bottom",
-                   "（物体が見えないので、車が向いている方を相手側にした）")
+        return
+    side = max(("top", "bottom"), key=votes.count)
+    apply_side(side, f"（{whys[side]}: {votes.count(side)}/{len(votes)}回）")
+    if len(set(votes)) > 1:
+        print(f"！！ 判定が割れました {votes}")
+        print('   board_vision の「自陣が下に写っている → 180度回す」で向きをそろえて、')
+        print('   FIELD = "top" に固定するのが確実です')
 
 
 def line_start():

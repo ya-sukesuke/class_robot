@@ -89,7 +89,10 @@ BGR_DRAW = {"red": (0, 0, 255), "orange": (0, 140, 255), "yellow": (0, 220, 255)
             "green": (0, 160, 0), "blue": (255, 80, 0)}
 BY_MARK = {"形": "shape", "形(色ちがい)": "shape?", "形(うすい色)": "pale"}   # 映像に描く印（日本語は描けないため）
 
-cfg = {"corners": [], "chroma_min": 60, "colors": DEFAULT_COLORS, "objects": []}
+#   flip: 盤が 180度 回って写るカメラ位置のとき True。補正後の画像を180度回して
+#         「自陣が上(y=0側) / 中央の仕切りが下端(y=BOARD_H)」にそろえる
+#         （こうしておけば main_haku.py は FIELD = "top" に固定でき、向きの推測が要らない）
+cfg = {"corners": [], "chroma_min": 60, "colors": DEFAULT_COLORS, "objects": [], "flip": False}
 if os.path.exists(CONF):
     cfg.update(json.load(open(CONF)))
     for k in ("rgb_lo", "rgb_hi"):            # 旧形式の設定は無視
@@ -605,6 +608,9 @@ def setup_cam(frame):
 def loop():
     global latest_dets, latest_frame
     dst = np.float32([[0, 0], [BOARD_W, 0], [BOARD_W, BOARD_H], [0, BOARD_H]])
+    # 盤が180度回って写るとき用。出力の四隅を入れ替えるだけで、物体の位置も車の角度も
+    # （どちらも M を通して盤面座標に直すので）まとめて「自陣が上」にそろう
+    dst_flip = np.float32([[BOARD_W, BOARD_H], [0, BOARD_H], [0, 0], [BOARD_W, 0]])
     font = cv2.FONT_HERSHEY_SIMPLEX
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     last_print = last_send = 0
@@ -673,7 +679,7 @@ def loop():
                    "corners": len(corners4)}
             dets = []
             if len(corners4) == 4:
-                M = cv2.getPerspectiveTransform(order(corners4), dst)
+                M = cv2.getPerspectiveTransform(order(corners4), dst_flip if cfg.get("flip") else dst)
                 board = cv2.warpPerspective(frame, M, (BOARD_W, BOARD_H))
                 blur = cv2.GaussianBlur(board, (5, 5), 0)
                 vis = board.copy()
@@ -768,6 +774,10 @@ def loop():
                     cv2.circle(vis, (sel["x"], sel["y"]), 26, (255, 255, 255), 2, cv2.LINE_AA)
                     cv2.circle(vis, (sel["x"], sel["y"]), 29, (0, 0, 0), 1, cv2.LINE_AA)
                 out["selected"] = None if sel is None else {k: sel[k] for k in ("id", "color", "x", "y", "registered")}
+                # 向きの確認用。board_vision は「自陣が上 / 仕切りが下端」で出す約束
+                put_label(vis, "our back wall (y=0)", (8, 20), bg=(45, 45, 45), scale=0.45)
+                put_label(vis, f"center line / opponent (y={BOARD_H})", (8, BOARD_H - 8),
+                          bg=(45, 45, 45), scale=0.45)
 
             else:
                 vis = np.zeros((BOARD_H, BOARD_W, 3), np.uint8)
@@ -992,7 +1002,9 @@ pre{font-size:11.5px;max-height:260px;overflow:auto;background:var(--bg);padding
     <div class=guide id=cguide></div>
     <div class="row" style="margin-top:10px">
       <button id=resetbtn>四隅リセット（やり直す）</button>
+      <button id=flipbtn>自陣が下に写っている → 180度回す</button>
     </div>
+    <p class=hint id=fliphint></p>
     <div class=msg id=cmsg></div>
   </section>
   <section class=card>
@@ -1279,8 +1291,12 @@ function load() {
   fetch('/cfg').then(r => r.json()).then(c => {
     regObjs = c.objects; renderTable(); renderGuide();
     if (document.activeElement != $('cm')) { $('cm').value = c.chroma_min; $('cmv').textContent = c.chroma_min; }
+    $('fliphint').textContent = c.flip
+      ? '✓ 180度回して表示中。下の盤面で「自陣（ブロックが無い奥の壁）が上」になっていればOK'
+      : '回転なし。下の盤面で自陣が下に写っているなら、上のボタンを押す';
   });
 }
+$('flipbtn').onclick = () => fetch('/flip').then(load);
 $('cm').oninput = () => { $('cmv').textContent = $('cm').value; fetch('/chroma?v=' + $('cm').value); };
 
 $('cambtn').onclick = () => {
@@ -1424,6 +1440,15 @@ class Handler(BaseHTTPRequestHandler):
                 tracker.forget()
             selected.update(id=None, x=None, y=None)
             save()
+        elif u.path == "/flip":
+            with tlock:
+                cfg["flip"] = not cfg.get("flip")
+                for o in cfg["objects"]:    # 登録した位置も180度回す（登録し直さなくてよいように）
+                    o["x"], o["y"] = BOARD_W - o["x"], BOARD_H - o["y"]
+                tracker.forget()            # 追跡中の位置は使えなくなるので忘れる
+            save()
+            print("補正後の盤面を" + ("180度回して出します（自陣が上になるようそろえる）"
+                                      if cfg["flip"] else "カメラに写ったままの向きで出します"))
         elif u.path == "/chroma":
             cfg["chroma_min"] = int(q["v"][0])
             save()
