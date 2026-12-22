@@ -71,8 +71,9 @@ SAFE_MARGIN = 30              # 盤の端からこの距離[px]より外へは�
 LINE_MARGIN = 10              # 車の先端はラインからこの距離[px]より相手側へ出さない（反則防止）
 LANE_XS = []                  # ブロックが乗っている白線（レーン）の x 座標[px]。例: [150, 300, 450]
                               # 空なら、ブロックの x をそのままレーンとして使う
-#   ※ LINE_Y と HOME_LINE_Y は「自陣が上側に写るとき」の値を書く。
-#     自陣が下側に写るとき（180度回って見えるフィールド）は、上下を反転した値（BOARD_H − 値）が自動で使われる
+#   ※ LINE_Y・HOME_LINE_Y・LANE_XS・STANDBY_X は「自陣が上側に写るとき」の値を書く。
+#     自陣が下側に写るとき（180度回って見えるフィールド）は、盤ごと 180度 回って写るので
+#     y は BOARD_H − 値、x は BOARD_W − 値 に自動で直して使われる
 
 # --- 自陣の向きの自動判定（FIELD = "auto" のとき）---
 #   手がかり： ① 車から見て物体がある方が相手側（物体は自分と相手の間にあるため）
@@ -213,23 +214,29 @@ LOOP_DT = 0.05          # 制御の周期[秒]
 # ================================================
 
 LINE_Y_CFG, HOME_LINE_Y_CFG = LINE_Y, HOME_LINE_Y   # 設定に書いた値（自陣が上側に写るときの y）
+LANE_XS_CFG, STANDBY_X_CFG = list(LANE_XS), STANDBY_X   # 設定に書いた値（自陣が上側に写るときの x）
+OUR_SIDE_CFG = OUR_SIDE                 # 設定に書いた値（自動判定できなかったときはこれを使う）
 OPP = 1                                 # 相手側へ向かうときの y の増える向き（apply_side で決まる）
 FACE_LINE_ANGLE = 90                    # ラインの方を向いたときの車の角度（下=+90, 上=-90）
 
 
 def apply_side(side, why="", show=True):
-    """自陣が盤面画像のどちら側に写るかを決めて、y に関わる設定を合わせる。
-    "bottom"（180度回って写っている）なら、設定の y を上下反転（BOARD_H − y）して使う"""
-    global OUR_SIDE, OPP, FACE_LINE_ANGLE, LINE_Y, HOME_LINE_Y
+    """自陣が盤面画像のどちら側に写るかを決めて、場所に関わる設定を合わせる。
+    "bottom"（盤ごと180度回って写っている）なら、設定の y を上下反転（BOARD_H − y）、
+    x を左右反転（BOARD_W − x）して使う"""
+    global OUR_SIDE, OPP, FACE_LINE_ANGLE, LINE_Y, HOME_LINE_Y, LANE_XS, STANDBY_X
     OUR_SIDE = side
     OPP = 1 if side == "top" else -1
     FACE_LINE_ANGLE = 90 * OPP
     LINE_Y = LINE_Y_CFG if side == "top" else BOARD_H - LINE_Y_CFG
     HOME_LINE_Y = HOME_LINE_Y_CFG if side == "top" else BOARD_H - HOME_LINE_Y_CFG
+    LANE_XS = list(LANE_XS_CFG) if side == "top" else [BOARD_W - x for x in LANE_XS_CFG]
+    STANDBY_X = STANDBY_X_CFG if side == "top" else BOARD_W - STANDBY_X_CFG
     if show:
         print(f"自陣 = 盤面画像の{'上' if side == 'top' else '下'}側 / "
               f"相手側 = y が{'増える' if OPP == 1 else '減る'}方向 / "
-              f"ライン y={LINE_Y} / 中央の白線 y={HOME_LINE_Y} {why}")
+              f"ライン y={LINE_Y} / 中央の白線 y={HOME_LINE_Y}"
+              f"{'' if not LANE_XS else f' / レーン x={LANE_XS}'} {why}")
 
 
 apply_side(OUR_SIDE, show=False)
@@ -1169,23 +1176,25 @@ def detect_field():
         apply_side(FIELD, "（FIELD で固定）")
         return
     print("自陣の向きを判定中…（車と物体が見えるのを待つ）")
-    votes = []
+    votes, last_t = [], 0.0
     t0 = time.time()
     while len(votes) < FIELD_SAMPLES and time.time() - t0 < FIELD_FIND_TIME:
-        car, objs = car_receiver.get_location()
-        if car is not None and objs:
+        car, objs, recv_t = car_receiver.get_location_t()
+        # 同じデータは何回数えても1枚の写真なので、新しく届いた分だけ数える（1フレーム1票）
+        if recv_t != last_t and car is not None and objs:
+            last_t = recv_t
             ys = sorted(o["y"] for o in objs.values())
             mid = ys[len(ys) // 2]              # 物体の y の真ん中（1個だけ外れていても大丈夫なように）
             if abs(mid - car["y"]) >= FIELD_MIN_DIST:
                 votes.append("top" if mid > car["y"] else "bottom")
-        time.sleep(0.1)
+        time.sleep(0.03)
     if votes:
         side = max(("top", "bottom"), key=votes.count)
         apply_side(side, f"（車から見て物体がある方を相手側にした: {votes.count(side)}/{len(votes)}回）")
         return
     car, _ = car_receiver.get_location()
     if car is None:
-        apply_side(OUR_SIDE, "（車が見えないので設定のまま。board_vision.py を確認）")
+        apply_side(OUR_SIDE_CFG, "（車が見えないので設定のまま。board_vision.py を確認）")
     elif abs(car["y"] - BOARD_H / 2) >= FIELD_MIN_DIST:
         apply_side("top" if car["y"] < BOARD_H / 2 else "bottom",
                    "（物体が見えないので、車がいる方を自陣にした）")

@@ -59,11 +59,18 @@ def get_data():
 
 def get_location():
     """(car, objs) を返す。データが古いときは (None, {})"""
-    data = get_data()
-    if data is None:
-        return None, {}
+    car, objs, _ = get_location_t()
+    return car, objs
+
+def get_location_t():
+    """(car, objs, 受信時刻) を返す。データが古いときは (None, {}, 0.0)。
+    受信時刻は「同じデータを二重に数えない」ために使う（main_haku の detect_field）"""
+    with _lock:
+        if _latest is None or time.time() - _latest_t > TIMEOUT:
+            return None, {}, 0.0
+        data, t = _latest, _latest_t
     objs = {o["id"]: o for o in data.get("objects", [])}
-    return data.get("car"), objs
+    return data.get("car"), objs, t
 
 if __name__ == "__main__":
     start()

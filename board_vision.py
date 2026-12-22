@@ -58,8 +58,11 @@ SELECT_DIST = 40              # 未登録の物体を選択中、この距離[px
 SHAPE_MATCH = True            # True: 色が違って見えた物体も、形が似ていれば登録した名前を付ける
 SHAPE_TOL = 0.5               # 形の違いがこれ以下なら「同じ形」とみなす
                               # （0 = そっくり。大きくすると別の物にも名前が付いてしまう）
-SHAPE_RGB_TOL = 0.22          # ただし色がこれ以上違うものには名前を付けない
+SHAPE_RGB_TOL = 0.22          # ただし色がこれ以上違うものには名前を付けない（2段目「形」で使う）
                               # （0.1 = 少し違う / 0.2 = 黄↔橙くらい / 0.4 = 全然違う色）
+SHAPE_RGB_TOL_PALE = 0.45     # 白っぽく写った物体を探すとき（3段目・探し直し）の色のゆるさ。
+                              # 白飛びすると色は元からかなり離れるのでゆるくするが、
+                              # 無制限にすると「形が似ているだけの別の色の物」に名前が移ってしまう
 SHAPE_LEARN = 0.2             # 色で見つかったとき、覚えている形をこの割合だけ今の形に近づける（0 で覚え直さない）
 RESCUE_MISSING = True         # True: 見えなくなった登録物体を、色の濃さの条件をゆるめて
                               # 「最後に見えた位置のまわり」だけで探し直す
@@ -84,6 +87,7 @@ DEFAULT_COLORS = {
 }
 BGR_DRAW = {"red": (0, 0, 255), "orange": (0, 140, 255), "yellow": (0, 220, 255),
             "green": (0, 160, 0), "blue": (255, 80, 0)}
+BY_MARK = {"形": "shape", "形(色ちがい)": "shape?", "形(うすい色)": "pale"}   # 映像に描く印（日本語は描けないため）
 
 cfg = {"corners": [], "chroma_min": 60, "colors": DEFAULT_COLORS, "objects": []}
 if os.path.exists(CONF):
@@ -216,11 +220,17 @@ class Tracker:
         """覚えている形（無ければ登録したときの形。古い設定には形が無いので None になる）"""
         return self.shape.get(o["name"]) or o.get("shape")
 
+    def learnable(self, o, shape):
+        """今見えている形を覚えてよいか。登録したときの形からかけ離れていたら覚えない
+        （他の物体とくっついて1つの輪郭に写ったときなどに、覚えている形が本物からずれていくのを防ぐ）"""
+        base = o.get("shape")
+        return not base or shape_diff(shape, base) <= SHAPE_TOL
+
     def take(self, d, o, by):
         """検出した領域 d に、登録物体 o の名前を付けて位置（と形）を覚える"""
         d["id"], d["registered"], d["by"] = o["name"], True, by
         self.pos[o["name"]] = (d["x"], d["y"])
-        if by == "色" and d.get("shape") and SHAPE_LEARN > 0:
+        if by == "色" and d.get("shape") and SHAPE_LEARN > 0 and self.learnable(o, d["shape"]):
             self.shape[o["name"]] = blend_shape(self.ref_shape(o), d["shape"])
 
     def update(self, dets):
@@ -246,7 +256,8 @@ class Tracker:
         # --- 2段目・3段目: 色で見つからなかった物体を「形」で探す ---
         #   2段目「形」        … 色が少し違って見えた（黄↔橙など）→ TRACK_DIST まで探す
         #   3段目「形(色ちがい)」… 色が全然違って見えた（白っぽく写った）→ すぐ近く（RESCUE_DIST）だけ探す
-        for by, rgb_tol, max_dist in (("形", SHAPE_RGB_TOL, TRACK_DIST), ("形(色ちがい)", 9.9, RESCUE_DIST)):
+        for by, rgb_tol, max_dist in (("形", SHAPE_RGB_TOL, TRACK_DIST),
+                                     ("形(色ちがい)", SHAPE_RGB_TOL_PALE, RESCUE_DIST)):
             if not SHAPE_MATCH:
                 break
             cands = []
@@ -302,28 +313,34 @@ def rescue_missing(missing, chroma, blur, dets, ign_car):
             continue
         if any(np.hypot(d["x"] - cx, d["y"] - cy) < 20 for d in dets):
             continue                        # ふつうのマスクでもう拾っている物体
-        cands.append({"cnt": c, "x": cx, "y": cy, "shape": shape_of(c)})
-    found = []
-    for name in missing:
-        o = tracker.obj(name)
-        if o is None:
-            continue
-        px, py = tracker.last(o)
-        best, bd = None, 1e9
-        for cd in cands:
-            if np.hypot(cd["x"] - px, cd["y"] - py) > RESCUE_DIST:
+        inner = np.zeros(m.shape, np.uint8)
+        cv2.drawContours(inner, [c], -1, 255, -1)
+        bb, gg, rr = cv2.mean(blur, inner)[:3]
+        cands.append({"cnt": c, "x": cx, "y": cy, "shape": shape_of(c),
+                      "rgb": [int(rr), int(gg), int(bb)]})
+    # 形・色・距離を合わせて「よく似ている順」に 1対1 で確定する（Tracker.update と同じやり方）。
+    # 名前の順に早い者勝ちで決めると、あとの名前にもっと合う候補を先の名前が取ってしまう
+    pairs = []
+    for i, cd in enumerate(cands):
+        for name in missing:
+            o = tracker.obj(name)
+            if o is None:
+                continue
+            px, py = tracker.last(o)
+            dist = np.hypot(cd["x"] - px, cd["y"] - py)
+            if dist > RESCUE_DIST:
                 continue                    # 最後に見えた所から遠いものは別の物
             sd = shape_diff(cd["shape"], tracker.ref_shape(o))
-            if sd <= SHAPE_TOL and sd < bd:
-                best, bd = cd, sd
-        if best is None:
+            if sd <= SHAPE_TOL and rgb_diff(cd["rgb"], o["rgb"]) <= SHAPE_RGB_TOL_PALE:
+                pairs.append((sd + dist / RESCUE_DIST, i, name))
+    found, used_c, seen = [], set(), set()
+    for _, i, name in sorted(pairs):
+        if i in used_c or name in seen:
             continue
-        cands.remove(best)
-        inner = np.zeros(m.shape, np.uint8)
-        cv2.drawContours(inner, [best["cnt"]], -1, 255, -1)
-        bb, gg, rr = cv2.mean(blur, inner)[:3]
+        used_c.add(i); seen.add(name)
+        o, best = tracker.obj(name), cands[i]
         d = {"color": o["color"], "x": best["x"], "y": best["y"], "crossed": best["y"] > LINE_Y,
-             "rgb": [int(rr), int(gg), int(bb)], "_cnt": best["cnt"], "shape": best["shape"]}
+             "rgb": best["rgb"], "_cnt": best["cnt"], "shape": best["shape"]}
         tracker.take(d, o, "形(うすい色)")
         found.append(d)
     return found
@@ -735,7 +752,8 @@ def loop():
                                   (cx + 8, cy - 6), bg=col,
                                   fg=(0, 0, 0) if d["color"] in ("yellow", "orange") else (255, 255, 255))
                         if by != "色":                       # 形で見つけた（色が変わって見えた）
-                            put_label(vis, by, (cx + 8, cy + 12), bg=(60, 60, 60), scale=0.4)
+                            put_label(vis, BY_MARK.get(by, "shape"), (cx + 8, cy + 12),
+                                      bg=(60, 60, 60), scale=0.4)
                     else:                                    # 未登録：細い灰色の枠だけ（送信しない）
                         cv2.drawContours(vis, [c], -1, (170, 170, 170), 1, cv2.LINE_AA)
                         put_label(vis, "?", (cx + 8, cy - 6), fg=(220, 220, 220), scale=0.45)
@@ -1453,5 +1471,7 @@ if __name__ == "__main__":
     print(f"画面: {url} （送信先 {PI_IP}:{PI_PORT}）")
     if OPEN_BROWSER and "--no-open" not in sys.argv:
         # サーバを開いた後に少し待ってから開く（開いた直後だと真っ白になることがある）
-        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+        t = threading.Timer(0.8, lambda: webbrowser.open(url))
+        t.daemon = True     # Ctrl+C ですぐ終われるように（ふつうのスレッドだと発火まで終了を待つ）
+        t.start()
     srv.serve_forever()
