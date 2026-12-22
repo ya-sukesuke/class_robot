@@ -433,6 +433,26 @@ class LineFollower:
 lf = LineFollower()
 
 
+class CrossStop:
+    """後退中に「ラインセンサが横線（＝中央の白線）をまたいだ」のを見つける。
+    ※ 始めから横線の上にいるときに即止まらないよう、一度 横線から外れてから有効にする
+    ※ ラインセンサは車体の前側にあるので、後退中にセンサが横線を見つけた時点では
+      車の中心はもう白線を通り過ぎている（その分 下がりすぎる）。
+      そのため本番の後退では「カメラで止める」を主にして、これは
+      カメラで車が見えないときの頼りとして使う。
+      通り過ぎる量は back モード（python3 main_haku.py back）で測れる"""
+
+    def __init__(self):
+        self.armed = False
+
+    def hit(self):
+        """今、横線に着いたか（lf.read() が呼ばれるたびに lf.cross が更新される）"""
+        if not lf.cross:
+            self.armed = True       # 横線から外れた → 次に横線が来たら止める
+            return False
+        return self.armed
+
+
 # ---------------- 競技時間 ----------------
 t_end = None            # この時刻を過ぎたら止まる（start_clock() で決まる）
 
@@ -763,10 +783,11 @@ def pull_and_release(target, on_lane=True):
     # つかんだ時点で白線より後ろなら、白線では止めない（止まるか時間切れまで引く）
     use_line = c0 is None or not at_home_line(c0)
     pull_close = Closing()
+    cross = CrossStop()
 
     def pulled_enough(c, objs):
-        if c is None:
-            return use_line and lf.cross    # カメラが無いときはラインセンサの横線で止める
+        if c is None:                       # カメラで車が見えない → センサの横線だけが頼り
+            return use_line and cross.hit()
         now = time.time()
         rest = (c["y"] - HOME_LINE_Y) * OPP     # 白線までの残り[px]
         if use_line and rest <= pull_close.lead(rest) + BACK_LINE_STOP:   # 手前で止める（下がりすぎない）
@@ -797,10 +818,11 @@ def back_to_line(fix_overshoot=True):
     print("中央の白線まで後退")
 
     back_close = Closing()
+    cross = CrossStop()
 
     def reached(c, objs):
-        if c is None:
-            return lf.cross             # カメラが無いときはラインセンサの横線で止める
+        if c is None:                   # カメラで車が見えない → センサの横線だけが頼り
+            return cross.hit()
         rest = (c["y"] - HOME_LINE_Y) * OPP     # 白線までの残り[px]
         # カメラの遅れの分 + BACK_LINE_STOP だけ手前で止める（行き過ぎると前進して戻る分むだになる）
         return rest <= back_close.lead(rest) + BACK_LINE_STOP
@@ -1439,12 +1461,50 @@ def line_test():
 
 
 def back_test():
-    """後退だけを試す（カメラ必要）。ラインの方を向けて置いてから実行する"""
+    """後退だけを試す（カメラ必要）。レーンの上に、ラインの方を向けて置いてから実行する。
+      ・置いたときの向きを保ったまま下がる（曲がる量をそのまま測れるように）
+      ・ラインセンサが横線（中央の白線）を見つけたら止まる
+    曲がるなら KP_BACK（カメラの向きの補正）/ LINE_BACK_KP（ラインセンサの補正）を調整する。
+    LINE_BACK_KP = 0 にして真っすぐ下がるなら、ラインセンサの補正が逆向きに効いている"""
     car_receiver.start()
     time.sleep(1)
     detect_field()
-    print(f"{LINE_TEST_TIME}秒 真っすぐ後退します")
-    back_straight(LINE_TEST_TIME)
+    c0, _ = sense()
+    if c0 is None:
+        print("車が見えません（board_vision.py・マーカーを確認）")
+        return
+    hold = c0["angle"]
+    cross = CrossStop()
+    print(f"向き {hold:+.0f}° を保って下がります（最大 {BACK_LINE_TIME}秒 / 横線を見つけたら止まる）")
+    print(f"  KP_BACK={KP_BACK}  LINE_BACK_KP={LINE_BACK_KP}  速度={RETURN_SPEED}%")
+    last = {"t": 0.0}
+
+    def reached(c, objs):
+        if cross.hit():
+            print("  横線（中央の白線）をセンサで見つけた → 止まる")
+            return True
+        if c is not None and time.time() - last["t"] > LINE_PRINT:
+            last["t"] = time.time()
+            print(f"  向きのずれ {wrap180(hold - c['angle']):+.0f}°  "
+                  f"横へのずれ {c['x'] - c0['x']:+.0f}px  ライン {line_read()}")
+        return False
+
+    back_straight(BACK_LINE_TIME, reached, hold_angle=hold, speed=RETURN_SPEED)
+    c, _ = sense()
+    if c is None:
+        print("結果: 車が見えないので測れません")
+        return
+    print(f"結果: 横へ {c['x'] - c0['x']:+.0f}px ずれ / "
+          f"向きが {wrap180(c['angle'] - hold):+.0f}° 変わった / "
+          f"下がった距離 {math.hypot(c['x'] - c0['x'], c['y'] - c0['y']):.0f}px")
+    # センサが白線を見つけて止まった所で、車の中心が白線からどれだけ奥にいるかを測る
+    # （ラインセンサは車体の前側にあるため。HOME_LINE_Y が合っているかの確認にもなる）
+    over = (HOME_LINE_Y - c["y"]) * OPP
+    print(f"  車の中心の y = {c['y']:.0f} / HOME_LINE_Y = {HOME_LINE_Y}"
+          f" → 白線より {over:+.0f}px 奥（+ なら通り過ぎている）")
+    if abs(over) > 10:
+        print(f"  ※ 本番の後退はカメラ（HOME_LINE_Y）で止めるので、ここが大きくずれているなら")
+        print(f"     HOME_LINE_Y を {c['y']:.0f} 寄りに直すか、BACK_LINE_STOP（今 {BACK_LINE_STOP}px）で調整する")
 
 
 def servo_check():
